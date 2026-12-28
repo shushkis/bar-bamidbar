@@ -18,8 +18,6 @@ import os
 import re
 import secrets
 import time
-import urllib.error
-import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -660,61 +658,217 @@ def a_clear_shop(db, s, p, user, ctx):
 
 
 # ---------------------------------------------------------------- receipts (סריקת קבלה)
+# הקריאה עצמה (OCR) נעשית בחינם בטלפון עם Tesseract. השרת מקבל את המילים והמיקום שלהן,
+# מפרק לשורות מוצר / כמות / מחיר ומתאים לפריטי המלאי. התאמות שאושרו בקבלות קודמות נלמדות.
 
-RECEIPT_PROMPT = """זו תמונה של קבלה מקנייה לבר קהילתי. קרא את כל שורות המוצרים.
-להלן פריטי המלאי של הבר (מזהה | שם | יחידת מלאי):
-{items}
-
-החזר JSON בלבד, בלי טקסט נוסף, במבנה:
-{{"store": "שם החנות או ריק", "date": "YYYY-MM-DD או ריק", "total": מספר או null,
- "lines": [{{"text": "שם המוצר כפי שכתוב בקבלה", "qty": כמות שנקנתה ביחידות המלאי, "price": סכום השורה או null, "itemId": "מזהה פריט המלאי המתאים או null"}}]}}
-
-כללים: התאם כל שורה לפריט מלאי רק אם ברור שזה אותו מוצר (גם אם המותג שונה, למשל "ג'ין" כללי לפריט ג'ין).
-כמות ביחידות המלאי: בירות לפי מארזים (מארז 6 = 1), טוניק לפי פחיות, אלכוהול ומיצים לפי בקבוקים.
-מוצרים שאינם במלאי (קרח, כוסות, אוכל) החזר עם itemId null. אל תמציא שורות שלא מופיעות."""
+PRICE_RE = re.compile(r"^-?\d{1,5}[.,]\d{2}-?$")
+INT_RE = re.compile(r"^\d{1,3}$")
+HEB_RE = re.compile(r"[\u05d0-\u05ea]")
+DATE_RE = re.compile(r"(\d{1,2})[/.](\d{1,2})[/.](\d{2,4})")
+QTY_MARKS = {"x", "X", "×", "*", "א", "%", "\u200ex", "\u200eX"}
+TOTAL_WORDS = ("סה\"כ", "סהכ", "לתשלום", "לתשלו")
+SKIP_WORDS = ("מע\"מ", "מעמ", "ויזה", "אשראי", "מזומן", "עודף", "תודה", "קופה", "קופאי", "ח.פ", "עוסק", "טל ",
+              "כרטיס", "מאסטרקארד", "ישראכרט", "אמריקן", "חשבונית", "מספר", "שקית", "פיקדון", "חיסכון", "סניף", "שעה")
+DISCOUNT_WORDS = ("הנחה", "הנחת", "מבצע", "זיכוי")
 
 
-def call_ai(ctx, content):
-    token = ctx.get("oidc") or os.environ.get("AI_GATEWAY_API_KEY") or os.environ.get("VERCEL_OIDC_TOKEN")
-    if not token:
-        raise AppError("SETUP", "סריקת קבלות לא זמינה כרגע (אין חיבור לשירות ה-AI)")
-    body = {"model": os.environ.get("RECEIPT_MODEL", "anthropic/claude-sonnet-5"), "max_tokens": 3000,
-            "messages": [{"role": "user", "content": content}]}
-    req = urllib.request.Request("https://ai-gateway.vercel.sh/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+def clean_word(t):
+    return re.sub(r"[\u200e\u200f\u202a-\u202e]", "", str(t or "")).strip()
+
+
+def to_price(t):
+    t = clean_word(t).replace(",", ".")
+    neg = t.startswith("-") or t.endswith("-")
     try:
-        with urllib.request.urlopen(req, timeout=55) as r:
-            data = json.load(r)
-    except urllib.error.HTTPError as e:
-        print("AI error", e.code, e.read()[:500])
-        raise AppError("AI", "שירות סריקת הקבלות לא זמין כרגע. אפשר לעדכן ידנית.")
-    return data["choices"][0]["message"]["content"]
+        v = float(t.strip("-"))
+    except ValueError:
+        return None
+    return -v if neg else v
 
 
-def parse_json(textval):
-    m = re.search(r"\{.*\}", textval, re.S)
-    if not m:
-        raise AppError("AI", "לא הצלחתי לקרוא את הקבלה. נסו צילום חד יותר.")
-    return json.loads(m.group(0))
+def ocr_rows(lines):
+    """[{words:[{t,x0,x1}]}] -> רשימת שורות: {words, text, price}"""
+    rows, xs = [], []
+    for ln in lines or []:
+        ws = [{"t": clean_word(w.get("t")), "x0": float(w.get("x0") or 0), "x1": float(w.get("x1") or 0)}
+              for w in (ln.get("words") or []) if clean_word(w.get("t"))]
+        if ws:
+            rows.append(sorted(ws, key=lambda w: -w["x1"]))  # מימין לשמאל
+            xs += [w["x0"] for w in ws] + [w["x1"] for w in ws]
+    if not rows:
+        return []
+    left, right = min(xs), max(xs)
+    span = max(right - left, 1)
+    out_rows = []
+    for ws in rows:
+        price = None
+        last = ws[-1]
+        # מחיר = המילה השמאלית, אם היא מספר עשרוני ויש רווח גדול לפניה (עמודת המחירים)
+        if PRICE_RE.match(last["t"]) and (len(ws) == 1 or ws[-2]["x0"] - last["x1"] > span * 0.12
+                                          or last["x1"] < left + span * 0.4):
+            price = to_price(last["t"])
+            ws = ws[:-1]
+        out_rows.append({"words": [w["t"] for w in ws], "text": " ".join(w["t"] for w in ws).strip(), "price": price})
+    return out_rows
 
 
-def a_scan_receipt(db, s, p, user, ctx):
-    img = p.get("image") or ""
-    if not img.startswith("data:image/") or len(img) > 4_500_000:
-        raise AppError("VALIDATION", "התמונה לא תקינה או גדולה מדי")
+def is_qty_row(r):
+    toks = r["words"]
+    if not toks or len(toks) > 4:
+        return False
+    nums = [t for t in toks if re.match(r"^\d+([.,]\d+)?$", t)]
+    others = [t for t in toks if t not in nums]
+    return bool(nums) and all(t in QTY_MARKS or not HEB_RE.search(t) and len(t) <= 2 for t in others) and len(others) <= 2
+
+
+def qty_from_row(r, line_price):
+    toks = [t.replace(",", ".") for t in r["words"]]
+    decs = [float(t) for t in toks if re.match(r"^\d+\.\d+$", t)]
+    ints = [int(t) for t in toks if INT_RE.match(t)]
+    unit = decs[0] if decs else None
+    if unit and line_price:
+        q = abs(line_price) / unit
+        if q >= 0.9 and abs(q - round(q)) < 0.03:
+            return int(round(q)), unit
+        if len(decs) >= 2 and not ints:
+            return round(q, 3), unit  # מוצר שקיל: משקל X מחיר לק"ג
+    if ints:
+        return ints[0], unit  # המספר הימני
+    return 1, unit
+
+
+def fuzzy(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def receipt_match(text_val, items, learned):
+    n = norm(text_val)
+    if not n:
+        return None
+    if n in learned:
+        return learned[n]
+    best, score = None, 0.0
+    for key, iid in learned.items():  # דמיון לשורות שאושרו בעבר (גם עם שגיאות קריאה)
+        r = fuzzy(n, key)
+        if r > score:
+            best, score = iid, r
+    if score >= 0.82:
+        return best
+    for k, v in ALIASES.items():
+        if k in n:
+            if v == "__none__":
+                return None
+            c = [i for i in items if v in norm(i["name"])]
+            if c:
+                return c[0]["_id"]
+    words = [w for w in n.split() if w not in STOP and len(w) > 1 and not w.isdigit()]
+    best, score = None, 0.0
+    for it in items:
+        iwords = [w for w in norm(it["name"]).split() if w not in STOP and len(w) > 1]
+        s = 0.0
+        for w in words:
+            r = max([0.9 if len(w) >= 4 and (iw.startswith(w) or w.startswith(iw)) else fuzzy(w, iw)
+                     for iw in iwords] or [0])
+            s += 1.0 if r >= 0.85 else (0.6 if r >= 0.72 else 0)
+        iname = norm(it["name"])
+        for kind in ("מיץ", "סירופ", "בירה"):
+            if (kind in iname) != (kind in n) and kind in ("מיץ", "סירופ"):
+                s -= 0.7
+        if s > score:
+            best, score = it["_id"], s
+    return best if score >= 0.9 else None
+
+
+def pack_qty(text_val, qty, item):
+    """בירות במלאי נספרות במארזים: 'גולדסטאר 6*500' x3 = 3 מארזים; 18 בקבוקים בודדים = 3 מארזים."""
+    if not item or item.get("unit") != "מארז":
+        return qty
+    size = clean_num(item.get("size") or 6) or 6
+    if re.search(r"(\d+)\s*[*xX×]\s*\d{3}|\d{3}\s*[*xX×]\s*\d+|שישי|מארז|ארגז", text_val):
+        return qty
+    return round(qty / size, 2) if qty >= size else qty
+
+
+def parse_receipt(lines, items, learned, unit_prices=None):
+    unit_prices = unit_prices or {}
+    rows = ocr_rows(lines)
+    byid = {i["_id"]: i for i in items}
+    store, date, total, out_lines = "", "", "", []
+    last = None  # שורת המוצר האחרונה, שאליה שייכת שורת "כמות X מחיר" שאחריה
+    for r in rows:
+        t = r["text"]
+        if not store and HEB_RE.search(t) and r["price"] is None:
+            store = re.sub(r"\s*-\s*$", "", t)[:60]
+        if not date:
+            m = DATE_RE.search(t)
+            if m:
+                d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                y = y + 2000 if y < 100 else y
+                if 1 <= d <= 31 and 1 <= mo <= 12:
+                    date = f"{y:04d}-{mo:02d}-{d:02d}"
+        if is_qty_row(r):
+            if last is not None and not last.get("_q"):
+                last["qty"], _ = qty_from_row(r, last["price"] or None)
+                last["_q"] = True
+            last = None
+            continue
+        last = None
+        if any(w in t for w in TOTAL_WORDS) and r["price"] is not None:
+            if total == "":
+                total = clean_num(r["price"])
+            continue
+        if total != "":
+            continue  # אחרי הסה"כ באים מע"מ ותשלום, לא מוצרים
+        if not HEB_RE.search(t) or any(w in t for w in SKIP_WORDS) or len(norm(t)) < 3:
+            continue
+        if r["price"] is None:
+            # שורה בלי מחיר (קבלה מקומטת שובשה לשורות): נכנסת רק אם היא דומה לפריט מלאי
+            if not any(w in t for w in DISCOUNT_WORDS + TOTAL_WORDS) and receipt_match(t, items, learned):
+                last = {"text": t, "qty": 1, "price": "", "itemId": ""}
+                out_lines.append(last)
+            continue
+        if any(w in t for w in DISCOUNT_WORDS) or r["price"] < 0:
+            continue  # הנחה: לא משנה מלאי (נכללת בסה"כ)
+        last = {"text": t, "qty": 1, "price": clean_num(r["price"]), "itemId": ""}
+        out_lines.append(last)
+    res = []
+    for ln in out_lines:
+        got_qty = ln.pop("_q", False)
+        if ln["qty"]:
+            ln["itemId"] = receipt_match(ln["text"], items, learned) or ""
+            up = unit_prices.get(ln["itemId"])
+            q = ln["price"] / up if (not got_qty and up and ln["price"]) else 0
+            if q >= 1.5 and abs(q - round(q)) < 0.08:
+                ln["qty"] = int(round(q))  # אין שורת כמות: לפי המחיר ליחידת מלאי בקבלות קודמות
+            else:
+                ln["qty"] = clean_num(pack_qty(ln["text"], ln["qty"], byid.get(ln["itemId"])))
+        res.append(ln)
+    return {"store": store, "date": date, "total": total, "lines": res}
+
+
+def learned_matches(db):
+    """מקבלות קודמות: איזו שורה הותאמה לאיזה פריט, ומה היה המחיר ליחידת קבלה."""
+    learned, prices = {}, {}
+    for rec in db.receipts.find({}, {"lines": 1}).sort("ts", -1).limit(300):
+        for ln in rec.get("lines") or []:
+            k, iid = norm(ln.get("text")), ln.get("itemId")
+            if not iid:
+                continue
+            if k and k not in learned:
+                learned[k] = iid
+            q, pr = clean_num(ln.get("qty")), clean_num(ln.get("price") or 0)
+            if iid not in prices and q > 0 and pr > 0:
+                prices[iid] = pr / q
+    return learned, prices
+
+
+def a_parse_receipt(db, s, p, user, ctx):
     items = list(db.inventory.find({"active": True}))
-    listing = "\n".join(f'{i["_id"]} | {i["name"]} | {i.get("unit", "")}' for i in items)
-    raw = call_ai(ctx, [{"type": "text", "text": RECEIPT_PROMPT.format(items=listing)},
-                        {"type": "image_url", "image_url": {"url": img}}])
-    data = parse_json(raw)
     ids = {i["_id"] for i in items}
-    lines = []
-    for ln in data.get("lines") or []:
-        iid = ln.get("itemId") if ln.get("itemId") in ids else None
-        lines.append({"text": text(ln.get("text"), 120), "qty": clean_num(ln.get("qty") or 1),
-                      "price": clean_num(ln["price"]) if ln.get("price") not in (None, "") else "", "itemId": iid or ""})
-    return {"store": text(data.get("store"), 80), "date": text(data.get("date"), 10),
-            "total": clean_num(data["total"]) if data.get("total") not in (None, "") else "", "lines": lines}
+    learned, prices = learned_matches(db)
+    learned = {k: v for k, v in learned.items() if v in ids}
+    return parse_receipt(p.get("lines") or [], items, learned, prices)
 
 
 def a_apply_receipt(db, s, p, user, ctx):
@@ -929,7 +1083,7 @@ def run_weekly_cron(db, settings):
 FEATURE_ACTIONS = {
     "saveShift": a_save_shift, "deleteShift": a_delete_shift, "importShifts": a_import_shifts,
     "addShop": a_add_shop, "toggleShop": a_toggle_shop, "clearShop": a_clear_shop,
-    "scanReceipt": a_scan_receipt, "applyReceipt": a_apply_receipt, "listReceipts": a_list_receipts,
+    "parseReceipt": a_parse_receipt, "applyReceipt": a_apply_receipt, "listReceipts": a_list_receipts,
     "getReceiptImage": a_get_receipt_image,
     "usagePreview": a_usage_preview, "applyUsage": a_apply_usage,
     "pushKey": a_push_key, "pushSubscribe": a_push_subscribe, "pushUnsubscribe": a_push_unsubscribe,
