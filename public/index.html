@@ -118,6 +118,7 @@ var store = (function () { var mem = {}; function ls() { try { return window.loc
     setItem: function (k, v) { mem[k] = v; try { ls().setItem(k, v); } catch (e) { } },
     removeItem: function (k) { delete mem[k]; try { ls().removeItem(k); } catch (e) { } } }; })();
 var S = {
+  shView: 'next', ysh: '',
   token: store.getItem('bar_token') || '',
   name: store.getItem('bar_name') || '',
   tab: store.getItem('bar_tab') || 'recipes',
@@ -248,7 +249,7 @@ function render() {
     tabBtn('inventory', '📦', 'מלאי', urgent) +
     tabBtn('evening', '🧾', 'ערב בר') +
     tabBtn('shifts', '🗓️', 'משמרות', S.data.thisWeek && !S.data.thisWeek.closed && shiftPeople(S.data.thisWeek).length < 3 ? '!' : 0) +
-    tabBtn('billing', '💳', 'חיובים', openTotal ? '₪' : 0) +
+    tabBtn('billing', '💳', 'תשקיף', openTotal ? '₪' : 0) +
     '</nav>';
   syncDot();
   window.scrollTo(0, scrollY);
@@ -354,7 +355,7 @@ function inventoryView() {
   var need = needList();
   var urgent = urgentCount();
   var owner = S.data.settings.RESTOCK_OWNER;
-  var cats = uniq(inv.map(function (i) { return i.category; }));
+  var cats = uniq(inv.slice().sort(itemOrder).map(function (i) { return i.category; }));
   var html = '';
   html += need.length
     ? '<div class="alert"><b>' + (urgent ? '⚠️ ' + urgent + ' פריטים חסרים או עומדים להיגמר' : need.length + ' פריטים מתחת לכמות המומלצת') + '</b>' +
@@ -373,13 +374,25 @@ function inventoryView() {
     }).join('') + '</div>' : '<div class="empty">עוד לא נרשמו קניות</div>');
   }
   var list = S.invView === 'buy' ? need : inv;
-  if (S.invView === 'all') {
-    html += '<div class="chips"><button class="chip ' + (!S.invCat ? 'on' : '') + '" data-icat="">הכל</button>' + cats.map(function (c) { return '<button class="chip ' + (S.invCat === c ? 'on' : '') + '" data-icat="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div>';
-    if (S.invCat) list = list.filter(function (i) { return i.category === S.invCat; });
-  }
-  list.sort(function (a, b) { return itemStatus(a).o - itemStatus(b).o || String(a.category).localeCompare(String(b.category), 'he') || a.name.localeCompare(b.name, 'he'); });
+  var base = list;
+  html += '<div class="chips"><button class="chip ' + (!S.invCat ? 'on' : '') + '" data-icat="">הכל</button>' + cats.filter(function (c) { return base.some(function (i) { return i.category === c; }) || S.invCat === c; }).map(function (c) {
+    var k = base.filter(function (i) { return i.category === c; }).length;
+    return '<button class="chip ' + (S.invCat === c ? 'on' : '') + '" data-icat="' + esc(c) + '">' + esc(c) + ' <span class="mute">' + k + '</span></button>';
+  }).join('') + '</div>';
+  if (S.invCat) list = list.filter(function (i) { return i.category === S.invCat; });
+  list = list.slice().sort(itemOrder);
   if (!list.length) html += '<div class="empty">' + (S.invView === 'buy' ? 'אין מה לקנות 🎉' : 'אין פריטים') + '</div>';
+  var lastCat = null;
   html += list.map(function (it) {
+    var head = '';
+    if (!S.invCat && it.category !== lastCat) { lastCat = it.category; head = '<h2 class="sec">' + esc(it.category || 'אחר') + '</h2>'; }
+    return head + itemCard(it);
+  }).join('');
+  html += '<button class="fab" data-act="newItem" aria-label="פריט חדש">+</button>';
+  return html;
+}
+function itemCard(it) {
+  return [it].map(function (it) {
     var st = itemStatus(it), par = n(it.par), cur = n(it.current);
     var pct = par ? Math.min(100, Math.round(cur / par * 100)) : 100;
     var color = { out: 'var(--bad)', low: 'var(--warn)', under: 'var(--info)', ok: 'var(--ok)', over: 'var(--mute)' }[st.k];
@@ -390,9 +403,15 @@ function inventoryView() {
       '<div class="row" style="margin-top:10px"><button class="btn sm pri" data-restock="' + it.id + '">🛒 קניתי</button><button class="btn sm" data-count="' + it.id + '">ספירה</button>' +
       '<span class="grow"></span><button class="btn sm" data-edit-item="' + it.id + '">✎</button></div></div>';
   }).join('');
-  html += '<button class="fab" data-act="newItem" aria-label="פריט חדש">+</button>';
-  return html;
 }
+var CAT_ORDER = ['אלכוהול', 'ליקרים וורמוטים', 'מיצים', 'סירופים (מונין)', 'מיקסרים', 'בירות'];
+// סדר בתוך הקטגוריה: אותו סוג משקה אחד ליד השני (כל הוויסקי יחד וכו')
+var KIND_ORDER = [/וודקה/, /ג'ין|גין/, /טקילה|מזקל/, /רום/, /וויסקי|ויסקי|סינגל מאלט|בורבון|מאלט/, /ערק|אוזו/, /קאווה|יין|פרוסקו|שמפניה/,
+  /טריפל סק|קואנטרו/, /קהלואה|קפה/, /קמפרי|אפרול|ביטר/, /ורמוט/, /פסואה/, /ליים/, /חמוציות/, /אשכולית/, /תפוז/, /רימונ/, /אננס/, /למון|לימון/, /אלדר/, /טוניק/, /סודה/];
+function catIndex(c) { var i = CAT_ORDER.indexOf(c); return i < 0 ? CAT_ORDER.length : i; }
+function kindIndex(name) { for (var i = 0; i < KIND_ORDER.length; i++) if (KIND_ORDER[i].test(name)) return i; return KIND_ORDER.length; }
+function itemOrder(a, b) { return catIndex(a.category) - catIndex(b.category) || String(a.category).localeCompare(String(b.category), 'he') || kindIndex(a.name) - kindIndex(b.name) || a.name.localeCompare(b.name, 'he'); }
+function allCats() { return uniq(CAT_ORDER.concat(S.data.inventory.map(function (i) { return i.category; }))); }
 function findItem(id) { return S.data.inventory.filter(function (x) { return x.id === id; })[0]; }
 function stepper(id, val) {
   return '<div class="stepper"><button type="button" data-step="' + id + '" data-d="-1">−</button><input id="' + id + '" type="number" inputmode="decimal" value="' + val + '"><button type="button" data-step="' + id + '" data-d="1">+</button></div>';
@@ -424,7 +443,8 @@ function countModal(it) {
 }
 function itemModal(it) {
   var isNew = !it; it = it || { name: '', category: '', unit: 'בקבוק', par: 1, min: '', current: 0, notes: '' };
-  var cats = uniq(S.data.inventory.map(function (x) { return x.category; }));
+  var cats = allCats();
+  if (isNew && S.invCat) it.category = S.invCat;
   openModal('<h2>' + (isNew ? 'פריט חדש' : 'עריכת ' + esc(it.name)) + '</h2>' +
     '<label class="f">שם</label><input id="i_name" value="' + esc(it.name) + '">' +
     '<div class="two"><div><label class="f">קטגוריה</label><input id="i_category" list="icats" value="' + esc(it.category) + '"><datalist id="icats">' + cats.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>' +
@@ -450,12 +470,12 @@ function itemModal(it) {
 /* ---------- Evening ---------- */
 function eveningView() {
   var sales = S.data.openSales.filter(function (s) { return s.evening === S.evening && s.status === 'open'; });
-  var member = S.data.members.filter(function (m) { return m.id === S.memberId; })[0];
+  var member = currentBuyer();
   var html = '<div class="row" style="margin-bottom:10px"><label class="mute">ערב:</label><input id="ev_date" type="date" value="' + S.evening + '" style="flex:1"></div>';
   if (member) {
     var mine = sales.filter(function (s) { return s.memberId === member.id; });
     var tot = mine.reduce(function (a, s) { return a + n(s.total); }, 0);
-    html += '<div class="sel-member"><div class="row"><div class="grow"><h3>' + esc(member.name) + '</h3><div class="mute">' + (member.account ? 'חשבון ' + esc(member.account) + ' · ' : '') + 'הערב: <span class="total">' + money(tot) + '</span></div></div>' +
+    html += '<div class="sel-member"><div class="row"><div class="grow"><h3>' + esc(member.name) + '</h3><div class="mute">' + (member.guest ? 'לערב הזה בלבד · ' : '') + (member.yishuv ? esc(member.yishuv) + ' · ' : '') + (member.account ? 'חשבון ' + esc(member.account) + ' · ' : '') + 'הערב: <span class="total">' + money(tot) + '</span></div></div>' +
       '<button class="btn sm" data-act="clearMember">החלפה</button></div></div>';
     var cats = uniq(S.data.products.map(function (p) { return p.category; }));
     cats.forEach(function (c) {
@@ -467,16 +487,17 @@ function eveningView() {
     if (mine.length) html += '<h2 class="sec">מה ' + esc(member.name) + ' לקח/ה הערב</h2><div class="card">' + mine.map(saleLine).join('') + '</div>';
   } else {
     html += '<input id="mq" class="big" type="search" placeholder="🔍 מי קונה? חיפוש שם או מספר חשבון" value="' + esc(S.memberQ) + '" autocomplete="off">' +
+      '<div class="chips"><button class="chip ' + (!S.ysh ? 'on' : '') + '" data-ysh="">כל היישובים</button>' + YISHUVIM.map(function (y) { return '<button class="chip ' + (S.ysh === y ? 'on' : '') + '" data-ysh="' + esc(y) + '">' + esc(y) + '</button>'; }).join('') + '</div>' +
       '<div class="member-pick">' + memberPicker() + '</div>';
   }
   // סיכום הערב
   var by = {};
-  sales.forEach(function (s) { (by[s.memberId] = by[s.memberId] || { name: s.memberName, total: 0, n: 0 }); by[s.memberId].total += n(s.total); by[s.memberId].n += n(s.qty); });
+  sales.forEach(function (s) { (by[s.memberId] = by[s.memberId] || { name: s.memberName, ys: s.memberYishuv, total: 0, n: 0 }); by[s.memberId].total += n(s.total); by[s.memberId].n += n(s.qty); });
   var keys = Object.keys(by);
   var evTotal = sales.reduce(function (a, s) { return a + n(s.total); }, 0);
   html += '<h2 class="sec">סיכום הערב · ' + keys.length + ' אנשים · <span class="total">' + money(evTotal) + '</span></h2>';
   html += keys.length ? '<div class="card">' + keys.sort(function (a, b) { return by[a].name.localeCompare(by[b].name, 'he'); }).map(function (k) {
-    return '<div class="line" data-pick="' + k + '"><div class="grow"><b>' + esc(by[k].name) + '</b> <span class="mute">' + by[k].n + ' פריטים</span></div><span class="total">' + money(by[k].total) + '</span></div>';
+    return '<div class="line" data-pick="' + esc(k) + '"><div class="grow"><b>' + esc(by[k].name) + '</b> <span class="mute">' + (by[k].ys ? esc(by[k].ys) + ' · ' : '') + by[k].n + ' פריטים</span></div><span class="total">' + money(by[k].total) + '</span></div>';
   }).join('') + '</div>' : '<div class="empty">עוד אין רישומים לערב הזה</div>';
   html += usageCard();
   if (S.queue.length) html += '<div class="mute" style="text-align:center">⏳ ' + S.queue.length + ' רישומים ממתינים לשליחה (יישלחו כשיחזור החיבור)</div>';
@@ -487,25 +508,51 @@ function saleLine(s) {
     '<div class="mute">' + esc(s.user) + ' · ' + new Date(s.ts).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' }) + '</div></div>' +
     '<span>' + money(s.total) + '</span>' + (s._pending ? '' : '<button class="x" data-void="' + s.id + '" aria-label="ביטול">✕</button>') + '</div>';
 }
+var YISHUVIM = ['אלון', 'כפר אדומים', 'נופי פרת'];
+// קונים מזדמנים (לערב הזה בלבד) לא נשמרים ברשימה. הם מופיעים רק דרך השורות שנרשמו להם.
+function tonightGuests() {
+  var g = {};
+  S.data.openSales.forEach(function (s) { if (String(s.memberId).indexOf('guest:') === 0 && (s.evening === S.evening || s.memberId === S.memberId)) g[s.memberId] = { id: s.memberId, name: s.memberName, yishuv: s.memberYishuv || '', account: s.memberAccount || '', guest: true }; });
+  if (S.guest) g[S.guest.id] = S.guest;
+  return Object.keys(g).map(function (k) { return g[k]; });
+}
+function currentBuyer() {
+  return S.data.members.filter(function (m) { return m.id === S.memberId; })[0] || tonightGuests().filter(function (m) { return m.id === S.memberId; })[0];
+}
 function memberPicker() {
   var q = norm(S.memberQ);
   var tonight = {}; S.data.openSales.forEach(function (s) { if (s.evening === S.evening) tonight[s.memberId] = 1; });
-  var list = S.data.members.filter(function (m) { return !q || norm(m.name + ' ' + m.account).indexOf(q) >= 0; })
+  var list = S.data.members.concat(tonightGuests()).filter(function (m) { return (!q || norm(m.name + ' ' + (m.account || '')).indexOf(q) >= 0) && (!S.ysh || m.yishuv === S.ysh); })
     .sort(function (a, b) { return (tonight[b.id] ? 1 : 0) - (tonight[a.id] ? 1 : 0) || a.name.localeCompare(b.name, 'he'); }).slice(0, 40);
-  var html = list.map(function (m) { return '<button data-pick="' + m.id + '"><b>' + esc(m.name) + '</b> <span class="mute">' + esc(m.account || '') + (tonight[m.id] ? ' · פתוח הערב' : '') + '</span></button>'; }).join('');
-  if (S.memberQ.trim()) html += '<button data-act="newMember" style="border-color:var(--acc)">➕ הוספת "' + esc(S.memberQ.trim()) + '" כקונה חדש</button>';
-  else if (!list.length) html += '<div class="empty">אין עדיין קונים ברשימה. מקלידים שם כדי להוסיף.</div>';
+  var html = list.map(function (m) { return '<button data-pick="' + esc(m.id) + '"><b>' + esc(m.name) + '</b> <span class="mute">' + esc([m.yishuv, m.account].filter(Boolean).join(' · ')) + (m.guest ? ' · לערב בלבד' : '') + (tonight[m.id] ? ' · פתוח הערב' : '') + '</span></button>'; }).join('');
+  if (!list.length) html += '<div class="empty">' + (S.data.members.length ? 'לא נמצא ברשימה.' : 'רשימת הקונים עוד ריקה.') + '</div>';
+  html += '<button data-act="guest" style="border-color:var(--acc)">➕ קונה לערב הזה בלבד' + (S.memberQ.trim() ? ': "' + esc(S.memberQ.trim()) + '"' : '') + ' <span class="mute">(לא נשמר ברשימה)</span></button>';
   return html;
+}
+function guestModal() {
+  openModal('<h2>קונה לערב הזה בלבד</h2><div class="mute">החיוב יירשם על השם הזה, אבל הוא לא יישמר ברשימת הקונים.</div>' +
+    '<label class="f">שם מלא / משפחה</label><input id="g_name" value="' + esc(S.memberQ.trim()) + '">' +
+    '<label class="f">יישוב</label><select id="g_yishuv"><option value="">בחירה…</option>' + YISHUVIM.map(function (y) { return '<option' + (S.ysh === y ? ' selected' : '') + '>' + esc(y) + '</option>'; }).join('') + '</select>' +
+    '<label class="f">מספר חשבון / בית (לחיוב במזכירות, לא חובה)</label><input id="g_account">' +
+    '<div class="actions"><button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">המשך</button></div>');
+  $('#m_save').onclick = function () {
+    var name = $('#g_name').value.trim(), ys = $('#g_yishuv').value, acc = $('#g_account').value.trim();
+    if (!name) return toast('חסר שם', true);
+    if (!ys) return toast('צריך לבחור יישוב', true);
+    S.guest = { id: 'guest:' + uuid().replace(/[^A-Za-z0-9]/g, ''), name: name, yishuv: ys, account: acc, guest: true };
+    S.memberId = S.guest.id; S.memberQ = ''; closeModal(); render();
+  };
 }
 function memberModal(m) {
   var isNew = !m || !m.id; m = m || {};
   openModal('<h2>' + (isNew ? 'קונה חדש' : 'עריכת ' + esc(m.name)) + '</h2>' +
     '<label class="f">שם מלא / משפחה</label><input id="mm_name" value="' + esc(m.name || '') + '">' +
+    '<label class="f">יישוב</label><select id="mm_yishuv"><option value="">בחירה…</option>' + YISHUVIM.map(function (y) { return '<option' + (m.yishuv === y ? ' selected' : '') + '>' + esc(y) + '</option>'; }).join('') + '</select>' +
     '<label class="f">מספר חשבון ביישוב / מספר בית (לחיוב במזכירות)</label><input id="mm_account" value="' + esc(m.account || '') + '">' +
     '<label class="f">טלפון (לא חובה)</label><input id="mm_phone" type="tel" value="' + esc(m.phone || '') + '">' +
     '<div class="actions"><button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">שמירה</button></div>');
   $('#m_save').onclick = function () {
-    var rec = { id: m.id, version: m.version, name: $('#mm_name').value.trim(), account: $('#mm_account').value.trim(), phone: $('#mm_phone').value.trim() };
+    var rec = { id: m.id, version: m.version, name: $('#mm_name').value.trim(), yishuv: $('#mm_yishuv').value, account: $('#mm_account').value.trim(), phone: $('#mm_phone').value.trim() };
     this.disabled = true;
     call('saveMember', { member: rec }).then(function (x) {
       upsertLocal('members', x); closeModal();
@@ -516,14 +563,15 @@ function memberModal(m) {
 }
 function sell(productId, custom, recipeId) {
   var p = productId ? S.data.products.filter(function (x) { return x.id === productId; })[0] : null;
-  var m = S.data.members.filter(function (x) { return x.id === S.memberId; })[0];
+  var m = currentBuyer();
   if (!m) return;
   if (p && p.pickRecipe && recipeId === undefined) return recipePicker(p);
   var rec = recipeId ? S.data.recipes.filter(function (x) { return x.id === recipeId; })[0] : null;
-  var payload = { id: uuid(), evening: S.evening, memberId: m.id, qty: custom ? custom.qty : 1 };
+  var payload = { id: uuid(), evening: S.evening, qty: custom ? custom.qty : 1 };
+  if (m.guest) payload.guest = { id: m.id, name: m.name, yishuv: m.yishuv, account: m.account }; else payload.memberId = m.id;
   if (rec) payload.recipeId = rec.id;
   if (p) payload.productId = p.id; else { payload.productName = custom.name; payload.unitPrice = custom.price; }
-  var local = { id: payload.id, ts: new Date().toISOString(), evening: S.evening, memberId: m.id, memberName: m.name, productName: p ? p.name + (rec && rec.name !== p.name ? ': ' + rec.name : '') : custom.name,
+  var local = { id: payload.id, ts: new Date().toISOString(), evening: S.evening, memberId: m.id, memberName: m.name, memberYishuv: m.yishuv || '', memberAccount: m.account || '', productName: p ? p.name + (rec && rec.name !== p.name ? ': ' + rec.name : '') : custom.name,
     qty: payload.qty, unitPrice: p ? n(p.price) : n(custom.price), total: payload.qty * (p ? n(p.price) : n(custom.price)), user: S.data.user, status: 'open', _pending: true };
   S.data.openSales.push(local);
   S.queue.push({ action: 'addSale', payload: payload }); saveQueue();
@@ -565,8 +613,8 @@ function billingView() {
   return html;
 }
 function billTable(rows) {
-  return '<table><tr><th>שם</th><th>חשבון</th><th>סכום</th></tr>' + rows.map(function (r) {
-    return '<tr><td><b>' + esc(r.name) + '</b><div class="mute">' + esc(r.detail) + '</div></td><td>' + esc(r.account || '—') + '</td><td class="total">' + money(r.total) + '</td></tr>';
+  return '<table><tr><th>שם</th><th>יישוב / חשבון</th><th>סכום</th></tr>' + rows.map(function (r) {
+    return '<tr><td><b>' + esc(r.name) + '</b>' + (r.guest ? ' <span class="mute">(לערב בלבד)</span>' : '') + '<div class="mute">' + esc(r.detail) + '</div></td><td>' + esc(r.yishuv || '—') + '<div class="mute">' + esc(r.account || '') + '</div></td><td class="total">' + money(r.total) + '</td></tr>';
   }).join('') + '</table>';
 }
 function batchCard(b, fresh) {
@@ -581,13 +629,13 @@ function batchCard(b, fresh) {
 }
 function batchText(b) {
   return S.data.settings.BAR_NAME + ' - חיובים ' + heDate(b.fromDate) + ' עד ' + heDate(b.toDate) + '\n\n' +
-    b.rows.map(function (r) { return r.name + (r.account ? ' (חשבון ' + r.account + ')' : '') + ': ' + money(r.total); }).join('\n') +
+    b.rows.map(function (r) { return r.name + (r.yishuv ? ', ' + r.yishuv : '') + (r.account ? ' (חשבון ' + r.account + ')' : '') + ': ' + money(r.total); }).join('\n') +
     '\n\nסה"כ: ' + money(b.total) + ' · ' + b.people + ' אנשים';
 }
 function batchCsv(b) {
   var cell = function (v) { var s = String(v == null ? '' : v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  var lines = [['שם', 'מספר חשבון', 'סכום', 'פירוט']].concat(b.rows.map(function (r) { return [r.name, r.account || '', r.total, r.detail]; }));
-  lines.push(['סה"כ', '', b.total, '']);
+  var lines = [['שם', 'יישוב', 'מספר חשבון', 'סכום', 'פירוט']].concat(b.rows.map(function (r) { return [r.name, r.yishuv || '', r.account || '', r.total, r.detail]; }));
+  lines.push(['סה"כ', '', '', b.total, '']);
   return '\ufeff' + lines.map(function (l) { return l.map(cell).join(','); }).join('\r\n');
 }
 function withBatch(id, fn) {
@@ -612,8 +660,9 @@ function settingsModal(section) {
     body = '<label class="f">שם הבר</label><input id="s_BAR_NAME" value="' + esc(s.BAR_NAME) + '">' +
       '<label class="f">מייל המזכירות (לחיובים)</label><input id="s_SECRETARIAT_EMAIL" type="email" value="' + esc(s.SECRETARIAT_EMAIL) + '">' +
       '<label class="f">אחראי מלאי השבוע</label><input id="s_RESTOCK_OWNER" value="' + esc(s.RESTOCK_OWNER) + '">' +
+      '<label class="f">קישור לקובץ המשמרות (גוגל שיטס, פתוח לצפייה למי שיש קישור)</label><input id="s_SHIFTS_SHEET_URL" dir="ltr" value="' + esc(s.SHIFTS_SHEET_URL || '') + '">' +
       '<label class="f">קוד כניסה חדש (ריק = בלי שינוי). שינוי מנתק את כולם.</label><input id="s_PIN" type="password" inputmode="numeric">' +
-      '<label class="f">התראות בטלפון הזה (בתחילת כל שבוע: מי במשמרת ומה חסר)</label>' +
+      '<label class="f">התראות בטלפון הזה (כל יום ראשון: מי על הבר השבוע, או התראה כשאין אף אחד)</label>' +
       (store.getItem('bar_push') ? '<div class="row"><span class="st ok">פעיל</span><span class="grow"></span><button class="btn sm" data-act="pushTest">שליחת בדיקה</button><button class="btn sm" data-act="pushOff">כיבוי</button></div>'
         : '<button class="btn block" data-act="pushOn">🔔 הפעלת התראות</button>') +
       '<div class="actions"><button class="btn bad" data-act="logout">יציאה</button><button class="btn pri" id="m_save">שמירה</button></div>';
@@ -623,18 +672,18 @@ function settingsModal(section) {
     }).join('') + '<div style="height:10px"></div><button class="btn block" data-edit-product="">+ מוצר חדש</button>';
   } else {
     body = S.data.members.slice().sort(function (a, b) { return a.name.localeCompare(b.name, 'he'); }).map(function (m) {
-      return '<div class="line"><div class="grow"><b>' + esc(m.name) + '</b> <span class="mute">' + esc(m.account || 'חסר מספר חשבון') + '</span></div><button class="btn sm" data-edit-member="' + m.id + '">✎</button></div>';
+      return '<div class="line"><div class="grow"><b>' + esc(m.name) + '</b> <span class="mute">' + esc((m.yishuv || 'חסר יישוב') + ' · ' + (m.account || 'חסר מספר חשבון')) + '</span></div><button class="btn sm" data-edit-member="' + m.id + '">✎</button></div>';
     }).join('') + '<div style="height:10px"></div><button class="btn block" data-edit-member="">+ קונה חדש</button>';
   }
   openModal('<div class="row"><h2 class="grow">הגדרות</h2><button class="iconbtn" data-act="close">✕</button></div>' +
     '<div class="seg"><button data-sset="general" class="' + (section === 'general' ? 'on' : '') + '">כללי</button><button data-sset="products" class="' + (section === 'products' ? 'on' : '') + '">מחירון</button><button data-sset="members" class="' + (section === 'members' ? 'on' : '') + '">קונים</button></div>' + body);
   if (section === 'general') $('#m_save').onclick = function () {
     var vals = {};
-    ['BAR_NAME', 'SECRETARIAT_EMAIL', 'RESTOCK_OWNER'].forEach(function (k) { vals[k] = $('#s_' + k).value.trim(); });
+    ['BAR_NAME', 'SECRETARIAT_EMAIL', 'RESTOCK_OWNER', 'SHIFTS_SHEET_URL'].forEach(function (k) { vals[k] = $('#s_' + k).value.trim(); });
     var pin = $('#s_PIN').value.trim(); if (pin) vals.PIN = pin;
     this.disabled = true;
     call('saveSettings', { settings: vals }).then(function (ns) {
-      S.data.settings = ns; closeModal(); render(); toast('נשמר');
+      S.data.settings = ns; closeModal(); toast('נשמר'); load(true);
       if (pin) logout('הקוד שונה. התחברו עם הקוד החדש.');
     }, enableSave);
   };
@@ -945,42 +994,136 @@ function shiftPeople(sh) { return [sh.lead].concat(sh.team || []).filter(Boolean
 function heDay(d) { var x = new Date(d + 'T12:00:00'); return ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'][x.getDay()]; }
 function weekCard() {
   var sh = S.data.thisWeek, need = needList().length + (S.data.shoplist || []).filter(function (f) { return !f.done; }).length;
-  return '<div class="alert' + (sh ? ' good' : '') + '"><b>השבוע בבר</b><div style="margin-top:4px">' +
-    (sh ? (sh.closed ? 'סגור · ' + esc(sh.notes) : 'יום ' + heDay(sh.date) + ' ' + heDate(sh.date) + ': <b>' + esc(shiftPeople(sh).join(', ') || 'עוד לא שובץ') + '</b>' + (sh.notes ? ' · ' + esc(sh.notes) : '')) : 'אין משמרת רשומה השבוע') +
+  var nobody = !sh || (!sh.closed && !shiftPeople(sh).length);
+  return '<div class="alert' + (nobody ? '' : ' good') + '"><b>השבוע בבר</b><div style="margin-top:4px">' +
+    (!sh ? '⚠️ אין משמרת רשומה השבוע' : sh.closed ? 'סגור · ' + esc(sh.notes) : 'יום ' + heDay(sh.date) + ' ' + heDate(sh.date) + ': <b>' + esc(shiftPeople(sh).join(', ') || '⚠️ אין אף אחד משובץ') + '</b>' + (sh.notes ? ' · ' + esc(sh.notes) : '')) +
     '</div><div class="mute" style="color:var(--text);opacity:.85">' + (need ? need + ' פריטים לקנות' : 'המלאי מלא') + '</div>' +
-    '<div class="row" style="margin-top:10px"><button class="btn sm pri" data-act="shareWeek">📤 שליחה לקבוצה</button><button class="btn sm" data-tab="inventory" data-goshop="1">לרשימת הקניות</button></div></div>';
+    '<div class="row" style="margin-top:10px;flex-wrap:wrap"><button class="btn sm pri" data-act="shareWeek">📤 שליחה לקבוצה</button>' +
+    (sh && !sh.closed && shiftPeople(sh).length ? '<button class="btn sm" data-edit-shift="' + sh.id + '">💬 קבוצת המשמרת</button>' : '') +
+    '<button class="btn sm" data-tab="inventory" data-goshop="1">לרשימת הקניות</button></div></div>';
+}
+function syncLine() {
+  var st = S.data.settings;
+  if (!st.SHIFTS_SHEET_URL) return '<div class="mute" style="margin:6px 0 10px">כדי שהמשמרות יתעדכנו לבד מקובץ המשמרות, מדביקים את הקישור לקובץ בהגדרות.</div>';
+  var when = st.shiftsSyncedAt ? new Date(st.shiftsSyncedAt * 1000).toLocaleString('he-IL', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'עוד לא';
+  return '<div class="row" style="margin:6px 0 10px;flex-wrap:wrap"><span class="mute grow">' + (st.shiftsSyncError ? '<span style="color:var(--bad)">⚠️ ' + esc(st.shiftsSyncError) + '</span>' : 'מסונכרן מקובץ המשמרות · ' + esc(when)) + '</span>' +
+    '<button class="btn sm" data-act="syncShifts">⟳ סנכרון</button><button class="btn sm" data-sheet="1">פתיחת הקובץ</button></div>';
 }
 function shiftsView() {
-  var t = today(), list = (S.data.shifts || []).filter(function (s) { return S.showPast ? s.date < t : s.date >= t; });
-  if (S.showPast) list.reverse();
-  var html = weekCard() + '<div class="seg"><button data-past="" class="' + (!S.showPast ? 'on' : '') + '">הבאות</button><button data-past="1" class="' + (S.showPast ? 'on' : '') + '">קודמות</button></div>';
+  var html = weekCard() + '<div class="seg"><button data-past="" class="' + (S.shView === 'next' ? 'on' : '') + '">הבאות</button><button data-past="1" class="' + (S.shView === 'past' ? 'on' : '') + '">קודמות</button>' +
+    '<button data-past="staff" class="' + (S.shView === 'staff' ? 'on' : '') + '">צוות הבר (' + (S.data.staff || []).length + ')</button></div>';
+  if (S.shView === 'staff') return html + staffView();
+  var t = today(), list = (S.data.shifts || []).filter(function (s) { return S.shView === 'past' ? s.date < t : s.date >= t; });
+  if (S.shView === 'past') list.reverse();
+  html += syncLine();
   html += list.length ? list.map(function (s) {
     var ppl = shiftPeople(s);
     return '<div class="card" data-edit-shift="' + s.id + '"><div class="row"><div style="text-align:center;min-width:54px"><div class="qty">' + heDate(s.date).slice(0, 5) + '</div><div class="mute">' + heDay(s.date) + '</div></div>' +
       '<div class="grow">' + (s.closed ? '<b style="color:var(--mute)">סגור</b>' : (s.lead ? '<b>' + esc(s.lead) + '</b> <span class="mute">ועד</span>' : '<span class="mute">אין אחראי</span>') +
       (s.team && s.team.length ? '<div>' + esc(s.team.join(' · ')) + '</div>' : '')) + (s.notes ? '<div class="mute">' + esc(s.notes) + '</div>' : '') + '</div>' +
-      (!s.closed && ppl.length < 3 ? '<span class="st low">חסרים</span>' : '') + '</div></div>';
+      (s.groupLink ? '<span title="יש קבוצה">💬</span>' : '') +
+      (!s.closed && !ppl.length ? '<span class="st out">אין אף אחד</span>' : !s.closed && ppl.length < 3 ? '<span class="st low">חסרים</span>' : '') + '</div></div>';
   }).join('') : '<div class="empty">אין משמרות</div>';
-  return html + '<button class="fab" data-act="newShift" aria-label="משמרת חדשה">+</button>';
+  return html + (S.data.settings.SHIFTS_SHEET_URL ? '' : '<button class="fab" data-act="newShift" aria-label="משמרת חדשה">+</button>');
 }
 function nextThursday() { var d = new Date(); d.setDate(d.getDate() + ((4 - d.getDay() + 7) % 7)); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
-function shiftModal(sh) {
-  var isNew = !sh; sh = sh || { date: nextThursday(), lead: '', team: [], notes: '', closed: false };
-  openModal('<h2>' + (isNew ? 'משמרת חדשה' : 'משמרת ' + heDate(sh.date)) + '</h2>' +
-    '<label class="f">תאריך</label><input id="sh_date" type="date" value="' + esc(sh.date) + '">' +
-    '<label class="f">אחראי/ת מהוועד</label><input id="sh_lead" value="' + esc(sh.lead) + '">' +
-    '<label class="f">צוות ומתנדבים (מופרדים בפסיק)</label><input id="sh_team" value="' + esc((sh.team || []).join(', ')) + '">' +
-    '<label class="f">הערות (אוכל, אירוע…)</label><input id="sh_notes" value="' + esc(sh.notes) + '">' +
-    '<label class="line"><input id="sh_closed" type="checkbox" ' + (sh.closed ? 'checked' : '') + ' style="width:22px;height:22px"><span>הבר סגור בשבוע הזה</span></label>' +
-    '<div class="actions">' + (!isNew ? '<button class="btn bad" id="m_del">מחיקה</button>' : '') + '<button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">שמירה</button></div>');
+
+/* ---------- צוות הבר ---------- */
+function staffView() {
+  var all = (S.data.staff || []).slice().sort(function (a, b) { return a.name.localeCompare(b.name, 'he'); });
+  var html = '<div class="mute" style="margin:6px 0 10px">מי שעושה משמרות בבר. הטלפון משמש לשליחת קישור לקבוצת הוואטסאפ של המשמרת.</div>';
+  ['צוות', 'מתנדב'].forEach(function (lv) {
+    var list = all.filter(function (x) { return x.level === lv; });
+    html += '<h2 class="sec">' + (lv === 'צוות' ? 'צוות' : 'מתנדבים') + ' (' + list.length + ')</h2>' + (list.length ? '<div class="card">' + list.map(function (x) {
+      return '<div class="line" data-edit-staff="' + x.id + '"><div class="grow"><b>' + esc(x.name) + '</b> <span class="mute" dir="ltr">' + esc(x.phone || 'אין טלפון') + '</span></div><span class="mute">✎</span></div>';
+    }).join('') + '</div>' : '<div class="empty">אין עדיין</div>');
+  });
+  return html + '<button class="fab" data-act="newStaff" aria-label="איש צוות חדש">+</button>';
+}
+function staffModal(x) {
+  var isNew = !x; x = x || { name: '', phone: '', level: 'מתנדב' };
+  openModal('<h2>' + (isNew ? 'הוספה לצוות הבר' : esc(x.name)) + '</h2>' +
+    '<label class="f">שם (כמו שהוא כתוב בקובץ המשמרות)</label><input id="st_name" value="' + esc(x.name) + '">' +
+    '<label class="f">טלפון</label><input id="st_phone" type="tel" inputmode="tel" dir="ltr" value="' + esc(x.phone) + '" placeholder="050-0000000">' +
+    '<label class="f">דרגה</label><div class="seg">' + ['צוות', 'מתנדב'].map(function (lv) { return '<button type="button" class="' + (x.level === lv ? 'on' : '') + '" data-lv="' + lv + '">' + (lv === 'צוות' ? 'צוות' : 'מתנדב/ת') + '</button>'; }).join('') + '</div>' +
+    '<div class="actions">' + (!isNew ? '<button class="btn bad" id="m_del">הסרה</button>' : '') + '<button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">שמירה</button></div>');
+  var level = x.level;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-lv]'), function (bt) {
+    bt.onclick = function (ev) { ev.stopPropagation(); level = bt.dataset.lv; Array.prototype.forEach.call(document.querySelectorAll('[data-lv]'), function (o) { o.className = o === bt ? 'on' : ''; }); };
+  });
   $('#m_save').onclick = function () {
+    this.disabled = true;
+    call('saveStaff', { staff: { id: x.id, version: x.version, name: $('#st_name').value.trim(), phone: $('#st_phone').value.trim(), level: level } })
+      .then(function () { closeModal(); return load(true); }, function (e) { if (e.code === 'CONFLICT') { closeModal(); load(true); } else enableSave(); });
+  };
+  if (!isNew) $('#m_del').onclick = function () {
+    ask('להסיר את ' + x.name + ' מצוות הבר?').then(function (ok) { if (ok) call('deleteStaff', { id: x.id, version: x.version }).then(function () { closeModal(); load(true); }); });
+  };
+}
+// מתאים שם מהמשמרת לאיש צוות: שם זהה, או שם פרטי שמתאים רק לאחד
+function findStaff(name) {
+  var all = S.data.staff || [], k = norm(name).replace(/\s+/g, ' ');
+  var hit = all.filter(function (x) { return norm(x.name) === k; });
+  if (hit.length) return hit[0];
+  var first = k.split(' ')[0];
+  hit = all.filter(function (x) { return norm(x.name).split(' ')[0] === first || norm(x.name).indexOf(k) === 0; });
+  return hit.length === 1 ? hit[0] : null;
+}
+function waPhone(p) { var d = String(p || '').replace(/\D/g, ''); if (d.charAt(0) === '0') d = '972' + d.slice(1); return d; }
+function shiftInviteText(sh, name) {
+  return 'היי ' + name + ', את/ה במשמרת בבר ביום ' + heDay(sh.date) + ' ' + heDate(sh.date).slice(0, 5) + '. זו הקבוצה של המשמרת: ' + sh.groupLink;
+}
+
+function shiftModal(sh) {
+  var isNew = !sh, fromSheet = !isNew && sh.source === 'sheet' && S.data.settings.SHIFTS_SHEET_URL;
+  sh = sh || { date: nextThursday(), lead: '', team: [], notes: '', closed: false };
+  var html = '<h2>' + (isNew ? 'משמרת חדשה' : 'משמרת יום ' + heDay(sh.date) + ' ' + heDate(sh.date)) + '</h2>';
+  if (!isNew && !sh.closed) {
+    var ppl = shiftPeople(sh);
+    html += '<label class="f">קבוצת וואטסאפ למשמרת</label><div class="mute">פותחים קבוצה בוואטסאפ, מעתיקים את קישור ההזמנה שלה (פרטי הקבוצה ← הזמנה באמצעות קישור) ומדביקים כאן. אחר כך שולחים לכל אחד בלחיצה.</div>' +
+      '<div class="row" style="margin-top:6px"><input id="sh_group" dir="ltr" placeholder="https://chat.whatsapp.com/…" value="' + esc(sh.groupLink || '') + '" style="flex:1"><button class="btn sm" id="sh_group_save">שמירה</button></div>';
+    html += '<div class="card" style="margin-top:10px">' + (ppl.length ? ppl.map(function (name) {
+      var st = findStaff(name);
+      var btn = !sh.groupLink ? '<span class="mute">צריך קישור לקבוצה</span>'
+        : st && st.phone ? '<a class="btn sm pri" target="_blank" rel="noopener" href="https://wa.me/' + waPhone(st.phone) + '?text=' + encodeURIComponent(shiftInviteText(sh, name)) + '">📲 שליחה</a>'
+        : '<span class="mute">' + (st ? 'אין טלפון' : 'לא ברשימת הצוות') + '</span>';
+      return '<div class="line"><div class="grow"><b>' + esc(name) + '</b> <span class="mute">' + esc(st ? (st.level === 'צוות' ? 'צוות' : 'מתנדב/ת') : '') + '</span></div>' + btn + '</div>';
+    }).join('') : '<div class="empty">אין אף אחד משובץ</div>') + '</div>' +
+      (sh.groupLink ? '<button class="btn block" id="sh_share">📤 שליחת הקישור דרך וואטסאפ (בחירת אנשים)</button>' : '');
+  }
+  if (fromSheet) {
+    html += '<div class="alert" style="margin-top:10px">המשמרת מגיעה מקובץ המשמרות. שינויים בשמות ובתאריך עושים בקובץ, והאפליקציה מתעדכנת לבד.<div class="row" style="margin-top:8px"><button class="btn sm" data-sheet="1">פתיחת הקובץ</button><button class="btn sm" data-act="syncShifts">⟳ סנכרון עכשיו</button></div></div>' +
+      '<div class="actions"><button class="btn" data-act="close">סגירה</button></div>';
+  } else {
+    html += '<label class="f">תאריך</label><input id="sh_date" type="date" value="' + esc(sh.date) + '">' +
+      '<label class="f">אחראי/ת מהוועד</label><input id="sh_lead" value="' + esc(sh.lead) + '">' +
+      '<label class="f">צוות ומתנדבים (מופרדים בפסיק)</label><input id="sh_team" value="' + esc((sh.team || []).join(', ')) + '">' +
+      '<label class="f">הערות (אוכל, אירוע…)</label><input id="sh_notes" value="' + esc(sh.notes) + '">' +
+      '<label class="line"><input id="sh_closed" type="checkbox" ' + (sh.closed ? 'checked' : '') + ' style="width:22px;height:22px"><span>הבר סגור בשבוע הזה</span></label>' +
+      '<div class="actions">' + (!isNew ? '<button class="btn bad" id="m_del">מחיקה</button>' : '') + '<button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">שמירה</button></div>';
+  }
+  openModal(html);
+  if ($('#sh_group_save')) $('#sh_group_save').onclick = function () {
+    var b = this; b.disabled = true;
+    call('setShiftGroup', { id: sh.id, groupLink: $('#sh_group').value.trim() }).then(function (x) {
+      return load(true).then(function () { shiftModal((S.data.shifts || []).filter(function (s) { return s.id === x.id; })[0] || x); toast('נשמר'); });
+    }, function () { b.disabled = false; });
+  };
+  if ($('#sh_share')) $('#sh_share').onclick = function () { shareText('המשמרת בבר ביום ' + heDay(sh.date) + ' ' + heDate(sh.date).slice(0, 5) + '. זו הקבוצה של המשמרת: ' + sh.groupLink); };
+  if ($('#m_save')) $('#m_save').onclick = function () {
     this.disabled = true;
     call('saveShift', { shift: { id: sh.id, version: sh.version, date: $('#sh_date').value, lead: $('#sh_lead').value, team: $('#sh_team').value, notes: $('#sh_notes').value, closed: $('#sh_closed').checked } })
       .then(function () { closeModal(); return load(true); }, function (e) { if (e.code === 'CONFLICT') { closeModal(); load(true); } else enableSave(); });
   };
-  if (!isNew) $('#m_del').onclick = function () {
+  if ($('#m_del')) $('#m_del').onclick = function () {
     ask('למחוק את המשמרת?').then(function (ok) { if (ok) call('deleteShift', { id: sh.id, version: sh.version }).then(function () { closeModal(); load(true); }); });
   };
+}
+function syncShiftsNow() {
+  call('syncShifts', {}).then(function (r) {
+    toast('המשמרות עודכנו' + (r.changed || r.removed ? ' (' + (r.changed + r.removed) + ' שינויים)' : ''));
+    closeModal(); return load(true);
+  }, function () { load(true); });
 }
 
 /* ---------- Push notifications ---------- */
@@ -1010,7 +1153,7 @@ document.addEventListener('click', function (e) {
   if (d.shopFree) { call('toggleShop', { id: d.shopFree, done: t.checked }).then(function (x) { S.data.shoplist = S.data.shoplist.map(function (f) { return f.id === x.id ? x : f; }); render(); }); return; }
   if (d.shopDel) { call('clearShop', { id: d.shopDel }).then(function () { S.data.shoplist = S.data.shoplist.filter(function (f) { return f.id !== d.shopDel; }); render(); }); return; }
   if (d.editShift) { shiftModal(S.data.shifts.filter(function (s) { return s.id === d.editShift; })[0]); return; }
-  if (d.past !== undefined) { S.showPast = !!d.past; render(); return; }
+  if (d.past !== undefined) { S.shView = d.past === 'staff' ? 'staff' : d.past ? 'past' : 'next'; render(); return; }
   if (d.goshop) { S.invView = 'shop'; setTimeout(render, 0); return; }
   switch (d.act) {
     case 'receipt': receiptStart(); break;
@@ -1046,7 +1189,7 @@ function closeModal(keepSettings) {
 
 /* =================== Events =================== */
 document.addEventListener('click', function (e) {
-  var t = e.target.closest('[data-tab],[data-act],[data-rcat],[data-recipe],[data-edit-recipe],[data-inv],[data-icat],[data-restock],[data-count],[data-edit-item],[data-pick],[data-sell],[data-void],[data-step],[data-sset],[data-edit-product],[data-edit-member],[data-batch],[data-dl],[data-mail],[data-wa],[data-copy]');
+  var t = e.target.closest('[data-tab],[data-act],[data-rcat],[data-recipe],[data-edit-recipe],[data-inv],[data-icat],[data-restock],[data-count],[data-edit-item],[data-pick],[data-sell],[data-void],[data-step],[data-sset],[data-edit-product],[data-edit-member],[data-batch],[data-dl],[data-mail],[data-wa],[data-copy],[data-ysh],[data-sheet],[data-edit-staff]');
   if (!t) return;
   var d = t.dataset;
   if (d.tab) { S.tab = d.tab; store.setItem('bar_tab', d.tab); window.scrollTo(0, 0); render(); return; }
@@ -1056,10 +1199,14 @@ document.addEventListener('click', function (e) {
   if (d.rcat !== undefined) { S.recipeCat = d.rcat; render(); return; }
   if (d.inv) { S.invView = d.inv; render(); return; }
   if (d.icat !== undefined) { S.invCat = d.icat; render(); return; }
+  if (d.ysh !== undefined) { S.ysh = d.ysh; render(); return; }
   if (d.restock) { restockModal(findItem(d.restock)); return; }
   if (d.count) { countModal(findItem(d.count)); return; }
   if (d.editItem) { itemModal(findItem(d.editItem)); return; }
   if (d.pick) { S.memberId = d.pick; S.memberQ = ''; S.tab = 'evening'; window.scrollTo(0, 0); render(); return; }
+  if (d.sheet !== undefined) { e.preventDefault(); window.open(S.data.settings.SHIFTS_SHEET_URL, '_blank', 'noopener'); return; }
+  if (d.editStaff !== undefined) { staffModal((S.data.staff || []).filter(function (x) { return x.id === d.editStaff; })[0]); return; }
+  if (d.groupLink) { groupLinkModal(d.groupLink); return; }
   if (d.sell) { sell(d.sell); return; }
   if (d.void) { var vid = d.void; ask('לבטל את השורה?').then(function (ok) { if (ok) call('voidSale', { id: vid }).then(function (x) { S.data.openSales = S.data.openSales.filter(function (s) { return s.id !== x.id; }); render(); toast('בוטל'); }); }); return; }
   if (d.sset) { settingsModal(d.sset); return; }
@@ -1078,7 +1225,9 @@ document.addEventListener('click', function (e) {
     case 'newRecipe': recipeModal(); break;
     case 'newItem': itemModal(); break;
     case 'clearMember': S.memberId = ''; render(); setTimeout(function () { var q = $('#mq'); if (q) q.focus(); }, 30); break;
-    case 'newMember': memberModal({ name: S.memberQ.trim() }); break;
+    case 'guest': guestModal(); break;
+    case 'syncShifts': syncShiftsNow(); break;
+    case 'newStaff': staffModal(); break;
     case 'customSale': customSaleModal(); break;
     case 'preview': S.billFrom = $('#b_from').value; S.billTo = $('#b_to').value; call('billingPreview', { from: S.billFrom, to: S.billTo }).then(function (p) { S.preview = p; S.lastBill = null; render(); }); break;
     case 'bill': doBill(); break;

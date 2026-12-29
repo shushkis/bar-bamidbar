@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 TZ = ZoneInfo("Asia/Jerusalem")
 SEED = json.loads((Path(__file__).parent / "seed.json").read_text(encoding="utf-8"))
 
@@ -103,7 +103,7 @@ def log(db, user, action, details=""):
 
 # ---------------------------------------------------------------- settings & auth
 
-PUBLIC_SETTINGS = ["BAR_NAME", "SECRETARIAT_EMAIL", "RESTOCK_OWNER", "LOW_RATIO"]
+PUBLIC_SETTINGS = ["BAR_NAME", "SECRETARIAT_EMAIL", "RESTOCK_OWNER", "LOW_RATIO", "SHIFTS_SHEET_URL", "shiftsSyncedAt", "shiftsSyncError"]
 
 
 def hash_pin(pin, salt):
@@ -304,11 +304,17 @@ def a_save_member(db, s, p, user):
     name = text(m.get("name"), 100)
     if not name:
         raise AppError("VALIDATION", "חסר שם")
+    if m.get("yishuv") and m["yishuv"] not in YISHUVIM:
+        raise AppError("VALIDATION", "יישוב לא מוכר")
     if not m.get("id"):
-        same = db.members.find_one({"active": True, "name": name, "account": text(m.get("account"), 40)})
+        same = db.members.find_one({"active": True, "name": name, "account": text(m.get("account"), 40),
+                                    "yishuv": text(m.get("yishuv"), 40)})
         if same:
             return out(same)
-    return upsert(db, "members", dict(m, name=name), user, ["name", "account", "phone"])
+    return upsert(db, "members", dict(m, name=name), user, ["name", "account", "phone", "yishuv"])
+
+
+YISHUVIM = ["אלון", "כפר אדומים", "נופי פרת"]
 
 
 def clean_uses(uses):
@@ -330,7 +336,20 @@ def a_add_sale(db, s, p, user):
     existing = db.sales.find_one({"_id": sid})
     if existing:
         return out(existing)  # שליחה כפולה (קליטה חלשה)
-    member = db.members.find_one({"_id": p.get("memberId")})
+    if p.get("guest"):
+        # קונה לערב הזה בלבד: לא נשמר ברשימת הקונים
+        g = p["guest"]
+        gname, gys = text(g.get("name"), 100), text(g.get("yishuv"), 40)
+        if not gname:
+            raise AppError("VALIDATION", "חסר שם")
+        if gys and gys not in YISHUVIM:
+            raise AppError("VALIDATION", "יישוב לא מוכר")
+        gid = text(g.get("id"), 60)
+        if not re.match(r"^guest:[A-Za-z0-9]{6,50}$", gid):
+            gid = "guest:" + new_id()
+        member = {"_id": gid, "name": gname, "account": text(g.get("account"), 40), "yishuv": gys}
+    else:
+        member = db.members.find_one({"_id": p.get("memberId")})
     if not member:
         raise AppError("NOT_FOUND", "הקונה לא נמצא")
     if p.get("productId"):
@@ -351,6 +370,7 @@ def a_add_sale(db, s, p, user):
     qty = num(p.get("qty")) or 1
     sale = {"_id": sid, "ts": now_iso(), "evening": text(p.get("evening"), 10) or today_str(),
             "memberId": member["_id"], "memberName": member["name"], "memberAccount": member.get("account", ""),
+            "memberYishuv": member.get("yishuv", ""),
             "productId": pid, "productName": pname, "qty": clean_num(qty), "unitPrice": clean_num(price),
             "total": clean_num(round(qty * price, 2)), "user": user, "status": "open", "batchId": "",
             "recipeId": recipe_id}
@@ -391,8 +411,13 @@ def sales_query(p, status="open"):
 def summarize(sales):
     by = {}
     for x in sales:
-        r = by.setdefault(x["memberId"], {"memberId": x["memberId"], "name": x["memberName"],
-                                          "account": x.get("memberAccount", ""), "total": 0, "lines": 0, "items": {}})
+        key = x["memberId"]
+        if str(key).startswith("guest:"):  # אותו אורח בכמה ערבים = שורה אחת
+            key = "guest|" + "|".join(norm(x.get(k, "")) for k in ("memberName", "memberYishuv", "memberAccount"))
+        r = by.setdefault(key, {"memberId": x["memberId"], "name": x["memberName"],
+                                          "account": x.get("memberAccount", ""), "yishuv": x.get("memberYishuv", ""),
+                                          "guest": str(x["memberId"]).startswith("guest:"),
+                                          "total": 0, "lines": 0, "items": {}})
         r["total"] += num(x["total"])
         r["lines"] += 1
         r["items"][x["productName"]] = r["items"].get(x["productName"], 0) + num(x["qty"])
@@ -402,7 +427,7 @@ def summarize(sales):
         r["detail"] = ", ".join(f"{k} x{clean_num(v)}" for k, v in r["items"].items())
         del r["items"]
         rows.append(r)
-    rows.sort(key=lambda r: r["name"])
+    rows.sort(key=lambda r: (r.get("yishuv") or "ת", r["name"]))
     return {"rows": rows, "total": clean_num(round(sum(r["total"] for r in rows), 2)), "count": len(sales)}
 
 
@@ -441,6 +466,12 @@ def a_save_settings(db, s, p, user):
     for k in ("BAR_NAME", "SECRETARIAT_EMAIL", "RESTOCK_OWNER"):
         if k in vals:
             upd[k] = text(vals[k], 200)
+    if "SHIFTS_SHEET_URL" in vals:
+        url = text(vals["SHIFTS_SHEET_URL"], 500)
+        if url and not sheet_export_url(url):
+            raise AppError("VALIDATION", "זה לא נראה כמו קישור לגוגל שיטס")
+        upd["SHIFTS_SHEET_URL"] = url
+        upd["shiftsSyncedAt"] = 0
     if "LOW_RATIO" in vals:
         upd["LOW_RATIO"] = min(1, max(0, num(vals["LOW_RATIO"]))) or 0.5
     if vals.get("PIN"):
@@ -459,7 +490,7 @@ def a_save_settings(db, s, p, user):
 
 # ---------------------------------------------------------------- migrations
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # גודל יחידת מלאי: כמה "יחידות בסיס" יש ביחידה אחת (מ"ל בבקבוק, בקבוקים במארז)
 DEFAULT_SIZES = [
@@ -496,10 +527,30 @@ def migrate(db, settings):
     """משדרג בסיס נתונים קיים. רץ פעם אחת לכל גרסה, ובטוח גם אם רץ פעמיים."""
     if settings.get("schema", 1) >= SCHEMA_VERSION:
         return settings
-    res = db.settings.find_one_and_update({"_id": "main", "schema": {"$ne": SCHEMA_VERSION}},
-                                          {"$set": {"schema": SCHEMA_VERSION}}, return_document=ReturnDocument.AFTER)
-    if res is None:  # מישהו אחר כבר מריץ את ההגירה
+    before = db.settings.find_one_and_update({"_id": "main", "schema": {"$ne": SCHEMA_VERSION}},
+                                             {"$set": {"schema": SCHEMA_VERSION}}, return_document=ReturnDocument.BEFORE)
+    if before is None:  # מישהו אחר כבר מריץ את ההגירה
         return db.settings.find_one({"_id": "main"})
+    old = before.get("schema", 1)
+    if old < 2:
+        migrate_v2(db)
+    if old < 3:
+        migrate_v3(db)
+    return db.settings.find_one({"_id": "main"})
+
+
+CATEGORY_RULES = [("מיץ", "מיצים"), ("סירופ", "סירופים (מונין)"), ("מונין", "סירופים (מונין)"), ("טוניק", "מיקסרים")]
+
+
+def migrate_v3(db):
+    """פיצול 'מיקסרים' לקטגוריות: מיצים, סירופי מונין, מיקסרים (טוניק וכו')."""
+    for it in db.inventory.find({"category": "מיקסרים"}):
+        cat = next((c for k, c in CATEGORY_RULES if k in it.get("name", "")), None)
+        if cat and cat != it.get("category"):
+            db.inventory.update_one({"_id": it["_id"]}, {"$set": {"category": cat}, "$inc": {"version": 1}})
+
+
+def migrate_v2(db):
     for it in db.inventory.find({"size": {"$exists": False}}):
         size, label = default_size(it.get("name", ""))
         db.inventory.update_one({"_id": it["_id"]}, {"$set": {"size": size, "sizeLabel": label}})
@@ -593,6 +644,9 @@ def a_save_shift(db, s, p, user, ctx):
     sh = p.get("shift") or {}
     vals = clean_shift(sh)
     if sh.get("id"):
+        cur = db.shifts.find_one({"_id": sh["id"]})
+        if cur and cur.get("source") == "sheet" and s.get("SHIFTS_SHEET_URL"):
+            raise AppError("VALIDATION", "המשמרת הזו מגיעה מקובץ המשמרות. מתקנים אותה בקובץ, והאפליקציה תתעדכן.")
         return versioned_update(db, "shifts", sh["id"], sh.get("version"), {"$set": vals}, user, "shift")
     doc = dict(vals, _id=new_id(), active=True, version=1, updatedAt=now_iso(), updatedBy=user)
     db.shifts.insert_one(doc)
@@ -628,6 +682,191 @@ def this_week_shift(db):
     end = (datetime.now(TZ) + timedelta(days=7)).strftime("%Y-%m-%d")
     d = db.shifts.find_one({"active": True, "date": {"$gte": today, "$lte": end}}, sort=[("date", 1)])
     return out(d) if d else None
+
+
+# ---------------------------------------------------------------- סנכרון משמרות מקובץ המשמרות (גוגל שיטס)
+# הקובץ משותף "לכל מי שיש קישור", אז אפשר להוריד אותו כ-CSV בלי חשבון גוגל. הקובץ הוא המקור:
+# תאריך שמופיע בו מתעדכן באפליקציה לפי מה שכתוב שם. הקישור עצמו שמור בהגדרות (בבסיס הנתונים), לא בקוד.
+
+SHEET_COLS = {"date": 1, "lead": 2, "team": range(3, 9), "notes": 9}  # B=תאריך, C=ועד, D-I=צוות ומתנדבים, J=הערות
+CLOSED_WORDS = ("סגור", "פסח", "חול המועד", "בוטל")
+
+
+def sheet_export_url(url):
+    m = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]{20,})", url or "")
+    if not m:
+        return ""
+    g = re.search(r"[#&?]gid=(\d+)", url)
+    return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=csv" + (f"&gid={g.group(1)}" if g else "")
+
+
+def parse_sheet_date(val):
+    m = re.match(r"^\s*(\d{1,2})\s*[./]\s*(\d{1,2})(?:\s*[./]\s*(\d{2,4}))?\s*$", val or "")
+    if not m:
+        return None
+    d, mo = int(m.group(1)), int(m.group(2))
+    y = int(m.group(3)) if m.group(3) else None
+    if y is not None and y < 100:
+        y += 2000
+    if not (1 <= d <= 31 and 1 <= mo <= 12):
+        return None
+    return d, mo, y
+
+
+def parse_shift_rows(rows, today=None):
+    """שורות CSV -> משמרות עם תאריך מלא. השנה לא תמיד כתובה, אז היא נגזרת מהשורות שאחריה:
+    הולכים מהסוף להתחלה, וכשהחודש 'קופץ' קדימה (ינואר -> דצמבר) יורדים שנה."""
+    today = today or datetime.now(TZ).date()
+    parsed = []
+    for r in rows:
+        r = list(r) + [""] * 12
+        dt = parse_sheet_date(r[SHEET_COLS["date"]])
+        if dt:
+            parsed.append((dt, r))
+    if not parsed:
+        return []
+    # שנה לשורה האחרונה: השנה הכתובה, או השנה שמביאה את התאריך הכי קרוב להיום
+    out_rows, year, prev_mo = [], None, None
+    for (d, mo, y), r in reversed(parsed):
+        if y:
+            year = y
+        elif year is None:
+            year = min((today.year - 1, today.year, today.year + 1),
+                       key=lambda yy: abs((datetime(yy, mo, min(d, 28)).date() - today).days))
+        elif prev_mo is not None and mo > prev_mo + 1:
+            year -= 1
+        prev_mo = mo
+        try:
+            date = datetime(year, mo, d).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+        cells = [str(c or "").strip() for c in r]
+        lead = cells[SHEET_COLS["lead"]]
+        team = [c for c in (cells[i] for i in SHEET_COLS["team"]) if c]
+        notes = cells[SHEET_COLS["notes"]]
+        everything = " ".join([lead] + team)
+        closed = any(w in lead for w in CLOSED_WORDS) or (len(set([lead] + team)) == 1 and bool(team))
+        if closed:
+            notes = notes or lead
+            lead, team = "", []
+        out_rows.append({"date": date, "lead": lead[:80], "team": [t[:60] for t in team], "notes": notes[:300],
+                         "closed": closed, "raw": everything[:200]})
+    out_rows.reverse()
+    return out_rows
+
+
+def fetch_sheet(url):
+    import csv
+    import io
+    import urllib.request
+    exp = sheet_export_url(url)
+    if not exp:
+        raise AppError("SETUP", "אין קישור תקין לקובץ המשמרות")
+    req = urllib.request.Request(exp, headers={"User-Agent": "bar-app"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        body = r.read().decode("utf-8-sig", "replace")
+    if body.lstrip().startswith("<"):
+        raise AppError("SETUP", "הקובץ לא פתוח לצפייה למי שיש קישור")
+    return list(csv.reader(io.StringIO(body)))
+
+
+def sync_shifts(db, settings, user="sync"):
+    url = settings.get("SHIFTS_SHEET_URL", "")
+    if not url:
+        return {"skipped": True}
+    try:
+        shifts = parse_shift_rows(fetch_sheet(url))
+    except AppError as e:
+        db.settings.update_one({"_id": "main"}, {"$set": {"shiftsSyncError": e.message, "shiftsSyncedAt": time.time()}})
+        raise
+    except Exception as e:  # noqa: BLE001
+        print("sheet sync error", repr(e)[:300])
+        db.settings.update_one({"_id": "main"}, {"$set": {"shiftsSyncError": "לא הצלחתי לקרוא את קובץ המשמרות",
+                                                         "shiftsSyncedAt": time.time()}})
+        raise AppError("SETUP", "לא הצלחתי לקרוא את קובץ המשמרות")
+    start = (datetime.now(TZ) - timedelta(days=60)).strftime("%Y-%m-%d")
+    shifts = [x for x in shifts if x["date"] >= start]
+    seen, changed = set(), 0
+    for x in shifts:
+        if x["date"] in seen:
+            continue
+        seen.add(x["date"])
+        vals = {k: x[k] for k in ("lead", "team", "notes", "closed")}
+        cur = db.shifts.find_one({"date": x["date"], "active": True})
+        if cur and all(cur.get(k) == v for k, v in vals.items()) and cur.get("source") == "sheet":
+            continue
+        if cur:
+            db.shifts.update_one({"_id": cur["_id"]}, {"$set": dict(vals, source="sheet", updatedAt=now_iso(), updatedBy=user),
+                                                      "$inc": {"version": 1}})
+        else:
+            db.shifts.insert_one(dict(vals, _id=new_id(), date=x["date"], active=True, version=1, source="sheet",
+                                      updatedAt=now_iso(), updatedBy=user))
+        changed += 1
+    # משמרת שנמחקה מהקובץ נמחקת גם כאן (רק כאלה שהגיעו מהקובץ)
+    removed = db.shifts.update_many({"active": True, "source": "sheet", "date": {"$gte": start, "$nin": list(seen)}},
+                                    {"$set": {"active": False}, "$inc": {"version": 1}}).modified_count
+    db.settings.update_one({"_id": "main"}, {"$set": {"shiftsSyncedAt": time.time(), "shiftsSyncError": ""}})
+    if changed or removed:
+        log(db, user, "sync shifts", f"{changed} changed, {removed} removed")
+    return {"changed": changed, "removed": removed, "count": len(seen)}
+
+
+def maybe_sync_shifts(db, settings):
+    """בטעינת האפליקציה: מסנכרן אם עברו יותר מ-20 דקות. תקלה בקובץ לא מפילה את האפליקציה."""
+    if not settings.get("SHIFTS_SHEET_URL") or time.time() - num(settings.get("shiftsSyncedAt")) < 1200:
+        return
+    try:
+        sync_shifts(db, settings)
+    except AppError:
+        pass
+
+
+# ---------------------------------------------------------------- צוות הבר (מי עושה משמרות) וקבוצת וואטסאפ למשמרת
+# הטלפונים נשמרים רק בבסיס הנתונים, לא בקוד.
+
+STAFF_LEVELS = ["צוות", "מתנדב"]
+
+
+def clean_phone(v):
+    d = re.sub(r"\D", "", str(v or ""))
+    if d.startswith("972"):
+        d = "0" + d[3:]
+    return d[:15]
+
+
+def a_save_staff(db, s, p, user, ctx):
+    m = p.get("staff") or {}
+    name = text(m.get("name"), 80)
+    if not name:
+        raise AppError("VALIDATION", "חסר שם")
+    level = m.get("level") if m.get("level") in STAFF_LEVELS else "מתנדב"
+    phone = clean_phone(m.get("phone"))
+    if phone and not re.match(r"^0\d{8,9}$", phone):
+        raise AppError("VALIDATION", "מספר הטלפון לא נראה תקין")
+    return upsert(db, "staff", dict(m, name=name, level=level, phone=phone), user, ["name", "phone", "level"])
+
+
+def a_delete_staff(db, s, p, user, ctx):
+    return versioned_update(db, "staff", p.get("id"), p.get("version"), {"$set": {"active": False}}, user, "delete")
+
+
+def a_set_shift_group(db, s, p, user, ctx):
+    link = text(p.get("groupLink"), 200)
+    if link and not re.match(r"^https://chat\.whatsapp\.com/[A-Za-z0-9]{10,40}/?$", link):
+        raise AppError("VALIDATION", "זה לא קישור הזמנה של וואטסאפ (מתחיל ב-https://chat.whatsapp.com/)")
+    doc = db.shifts.find_one_and_update({"_id": p.get("id"), "active": True},
+                                        {"$set": {"groupLink": link, "updatedAt": now_iso(), "updatedBy": user}},
+                                        return_document=ReturnDocument.AFTER)
+    if not doc:
+        raise AppError("NOT_FOUND", "המשמרת לא נמצאה")
+    return out(doc)
+
+
+def a_sync_shifts(db, s, p, user, ctx):
+    res = sync_shifts(db, s, user)
+    if res.get("skipped"):
+        raise AppError("SETUP", "עוד לא הוגדר קישור לקובץ המשמרות (בהגדרות)")
+    return dict(res, shifts=shifts_window(db), thisWeek=this_week_shift(db))
 
 
 # ---------------------------------------------------------------- free shopping list
@@ -1069,15 +1308,41 @@ def a_weekly(db, s, p, user, ctx):
 
 
 def a_push_test(db, s, p, user, ctx):
-    full, short = weekly_text(db, s)
-    return {"sent": send_push(db, s, "בר במדבר - השבוע", short)}
+    title, body = weekly_push(db, s)
+    return {"sent": send_push(db, s, title, body), "title": title, "body": body}
 
 
-def run_weekly_cron(db, settings):
-    full, short = weekly_text(db, settings)
-    n = send_push(db, settings, "בר במדבר - תחילת שבוע", short)
-    log(db, "cron", "weekly push", n)
-    return {"sent": n}
+def weekly_push(db, settings):
+    """ההתראה של יום ראשון: מי על הבר השבוע, או התראה לכולם כשאין אף אחד."""
+    sh = this_week_shift(db)
+    bar = settings.get("BAR_NAME", "בר במדבר")
+    _, short = weekly_text(db, settings)
+    stock = short.split(". ")[-1]
+    if sh and sh.get("closed"):
+        return f"{bar} - השבוע סגור", (sh.get("notes") or "הבר סגור השבוע")
+    if sh and (sh.get("lead") or sh.get("team")):
+        d = datetime.strptime(sh["date"], "%Y-%m-%d")
+        ppl = ", ".join([x for x in [sh.get("lead")] + sh.get("team", []) if x])
+        return f"{bar} - השבוע על הבר", f"{d.day}.{d.month}: {ppl}. {stock}"
+    when = ""
+    if sh:
+        d = datetime.strptime(sh["date"], "%Y-%m-%d")
+        when = f" ({d.day}.{d.month})"
+    return f"⚠️ {bar} - אין אף אחד השבוע", f"אין אף אחד משובץ על הבר השבוע{when}. מי יכול לקחת? מעדכנים בקובץ המשמרות."
+
+
+def run_daily_cron(db, settings):
+    """רץ כל בוקר: מסנכרן משמרות, וביום ראשון שולח את ההתראה השבועית."""
+    res = {}
+    try:
+        res["sync"] = sync_shifts(db, settings, "cron")
+    except AppError as e:
+        res["sync"] = {"error": e.message}
+    if datetime.now(TZ).weekday() == 6:  # יום ראשון
+        title, body = weekly_push(db, settings)
+        res["sent"] = send_push(db, settings, title, body)
+        log(db, "cron", "weekly push", res["sent"])
+    return res
 
 
 FEATURE_ACTIONS = {
@@ -1087,12 +1352,15 @@ FEATURE_ACTIONS = {
     "getReceiptImage": a_get_receipt_image,
     "usagePreview": a_usage_preview, "applyUsage": a_apply_usage,
     "pushKey": a_push_key, "pushSubscribe": a_push_subscribe, "pushUnsubscribe": a_push_unsubscribe,
-    "pushTest": a_push_test, "weekly": a_weekly,
+    "pushTest": a_push_test, "weekly": a_weekly, "syncShifts": a_sync_shifts,
+    "saveStaff": a_save_staff, "deleteStaff": a_delete_staff, "setShiftGroup": a_set_shift_group,
 }
 
 
 def bootstrap_extra(db, s):
+    maybe_sync_shifts(db, s)
     return {"shifts": shifts_window(db), "thisWeek": this_week_shift(db),
+            "staff": [out(d) for d in db.staff.find({"active": True}).sort("name", 1)],
             "shoplist": [out(d) for d in db.shoplist.find().sort("ts", 1)],
             "receipts": [out(d) for d in db.receipts.find({}, {"image": 0}).sort("ts", -1).limit(10)]}
 
@@ -1143,13 +1411,13 @@ async def api(request: Request):
 
 @app.get("/api/cron/weekly")
 def cron_weekly(request: Request):
-    """Vercel Cron: תחילת כל שבוע שולח התראה למי שהפעיל התראות."""
+    """Vercel Cron, כל בוקר: סנכרון משמרות, וביום ראשון התראה למי שהפעיל התראות."""
     secret = os.environ.get("CRON_SECRET", "")
     if not secret or request.headers.get("authorization") != f"Bearer {secret}":
         return JSONResponse({"ok": False}, status_code=401)
     db = get_db()
     settings = migrate(db, ensure_setup(db))
-    return {"ok": True, **run_weekly_cron(db, settings)}
+    return {"ok": True, **run_daily_cron(db, settings)}
 
 
 @app.get("/api/health")
