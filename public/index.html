@@ -522,7 +522,12 @@ function currentBuyer() {
 function memberPicker() {
   var q = norm(S.memberQ);
   var tonight = {}; S.data.openSales.forEach(function (s) { if (s.evening === S.evening) tonight[s.memberId] = 1; });
-  var list = S.data.members.concat(tonightGuests()).filter(function (m) { return (!q || norm(m.name + ' ' + (m.account || '')).indexOf(q) >= 0) && (!S.ysh || m.yishuv === S.ysh); })
+  // חיפוש לפי כמה אותיות משם פרטי או משפחה, גם כמה מילים בכל סדר
+  var words = q.split(' ').filter(Boolean);
+  var list = S.data.members.concat(tonightGuests()).filter(function (m) {
+    var hay = ' ' + norm(m.name + ' ' + (m.account || ''));
+    return words.every(function (w) { return hay.indexOf(' ' + w) >= 0 || (w.length > 2 && hay.indexOf(w) >= 0); }) && (!S.ysh || m.yishuv === S.ysh);
+  })
     .sort(function (a, b) { return (tonight[b.id] ? 1 : 0) - (tonight[a.id] ? 1 : 0) || a.name.localeCompare(b.name, 'he'); }).slice(0, 40);
   var html = list.map(function (m) { return '<button data-pick="' + esc(m.id) + '"><b>' + esc(m.name) + '</b> <span class="mute">' + esc([m.yishuv, m.account].filter(Boolean).join(' · ')) + (m.guest ? ' · לערב בלבד' : '') + (tonight[m.id] ? ' · פתוח הערב' : '') + '</span></button>'; }).join('');
   if (!list.length) html += '<div class="empty">' + (S.data.members.length ? 'לא נמצא ברשימה.' : 'רשימת הקונים עוד ריקה.') + '</div>';

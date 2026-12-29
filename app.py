@@ -834,6 +834,26 @@ def clean_phone(v):
     return d[:15]
 
 
+def a_import_members(db, s, p, user, ctx):
+    """ייבוא רשימת קונים (שמות בלבד) ליישוב. שם שכבר קיים באותו יישוב לא נוסף שוב."""
+    ys = text(p.get("yishuv"), 40)
+    if ys not in YISHUVIM:
+        raise AppError("VALIDATION", "יישוב לא מוכר")
+    have = {norm(d["name"]) for d in db.members.find({"active": True, "yishuv": ys}, {"name": 1})}
+    docs = []
+    for nm in p.get("names") or []:
+        nm = re.sub(r"\s+", " ", text(nm, 100)).strip()
+        if not nm or norm(nm) in have:
+            continue
+        have.add(norm(nm))
+        docs.append({"_id": new_id(), "name": nm, "yishuv": ys, "account": "", "phone": "", "active": True,
+                     "version": 1, "updatedAt": now_iso(), "updatedBy": user})
+    if docs:
+        db.members.insert_many(docs)
+    log(db, user, "import members", f"{ys} {len(docs)}")
+    return {"added": len(docs)}
+
+
 def a_save_staff(db, s, p, user, ctx):
     m = p.get("staff") or {}
     name = text(m.get("name"), 80)
@@ -1353,7 +1373,7 @@ FEATURE_ACTIONS = {
     "usagePreview": a_usage_preview, "applyUsage": a_apply_usage,
     "pushKey": a_push_key, "pushSubscribe": a_push_subscribe, "pushUnsubscribe": a_push_unsubscribe,
     "pushTest": a_push_test, "weekly": a_weekly, "syncShifts": a_sync_shifts,
-    "saveStaff": a_save_staff, "deleteStaff": a_delete_staff, "setShiftGroup": a_set_shift_group,
+    "saveStaff": a_save_staff, "importMembers": a_import_members, "deleteStaff": a_delete_staff, "setShiftGroup": a_set_shift_group,
 }
 
 
