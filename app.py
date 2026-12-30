@@ -312,6 +312,9 @@ def a_save_member(db, s, p, user):
         raise AppError("VALIDATION", "חסר שם")
     if m.get("yishuv") and m["yishuv"] not in YISHUVIM:
         raise AppError("VALIDATION", "יישוב לא מוכר")
+    if not m.get("id") and text(m.get("yishuv"), 40) == "אלון":
+        # אלון: הרשימה מגיעה מרשימת התושבים. קונה חדש באלון נרשם לערב בלבד
+        raise AppError("VALIDATION", "באלון לא מוסיפים לרשימה. אפשר לרשום קונה לערב הזה בלבד.")
     if not m.get("id"):
         same = db.members.find_one({"active": True, "name": name, "account": text(m.get("account"), 40),
                                     "yishuv": text(m.get("yishuv"), 40)})
@@ -363,6 +366,12 @@ def a_add_sale(db, s, p, user):
         if not prod:
             raise AppError("NOT_FOUND", "המוצר לא נמצא")
         pid, pname, price = prod["_id"], prod["name"], num(prod.get("price"))
+    elif p.get("recipeId") and not p.get("productName"):
+        # כפתור של קוקטייל ספציפי: השם והמחיר מהמתכון
+        rec = db.recipes.find_one({"_id": p["recipeId"]})
+        if not rec:
+            raise AppError("NOT_FOUND", "הקוקטייל לא נמצא")
+        pid, pname, price = "", rec["name"], num(rec.get("price"))
     else:
         pid, pname, price = "", text(p.get("productName"), 100), num(p.get("unitPrice"))
         if not pname:

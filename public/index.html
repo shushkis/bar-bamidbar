@@ -86,7 +86,8 @@ textarea{min-height:90px;resize:vertical}
 .alert b{font-size:16px}
 h2.sec{font-size:14px;color:var(--mute);font-weight:600;margin:16px 4px 8px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px}
-.prod{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px 6px;text-align:center;font-weight:600;font-size:14px;min-height:64px}
+.prod{position:relative;background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px 6px;text-align:center;font-weight:600;font-size:14px;min-height:64px}
+.prod .cnt{position:absolute;top:-7px;left:-5px;background:var(--acc);color:#1a1208;border-radius:11px;min-width:22px;padding:1px 6px;font-size:13px;font-weight:800}
 .prod small{display:block;color:var(--acc);font-weight:700;margin-top:4px}
 .prod:active{transform:scale(.96);background:var(--acc2)}
 .line{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);font-size:15px}
@@ -261,7 +262,7 @@ function render() {
     '<nav class="tabs">' +
     tabBtn('recipes', '🍸', 'קוקטיילים') +
     tabBtn('inventory', '📦', 'מלאי', urgent) +
-    tabBtn('evening', '🧾', 'ערב בר') +
+    tabBtn('evening', '🧾', 'חיובי בר') +
     tabBtn('shifts', '🗓️', 'משמרות', S.data.thisWeek && !S.data.thisWeek.closed && shiftPeople(S.data.thisWeek).length < 3 ? '!' : 0) +
     tabBtn('billing', '💳', 'תשקיף', openTotal ? '₪' : 0) +
     '</nav>';
@@ -441,7 +442,7 @@ function itemOrder(a, b) { return catIndex(a.category) - catIndex(b.category) ||
 function allCats() { return uniq(CAT_ORDER.concat(S.data.inventory.map(function (i) { return i.category; }))); }
 function findItem(id) { return S.data.inventory.filter(function (x) { return x.id === id; })[0]; }
 function stepper(id, val) {
-  return '<div class="stepper"><button type="button" data-step="' + id + '" data-d="-1">−</button><input id="' + id + '" type="number" inputmode="decimal" value="' + val + '"><button type="button" data-step="' + id + '" data-d="1">+</button></div>';
+  return '<div class="stepper"><button type="button" data-step="' + id + '" data-d="-0.5">−</button><input id="' + id + '" type="number" inputmode="decimal" step="0.5" value="' + val + '"><button type="button" data-step="' + id + '" data-d="0.5">+</button></div>';
 }
 function restockModal(it) {
   var cur = n(it.current), need = Math.max(0, n(it.par) - cur);
@@ -503,14 +504,16 @@ function eveningView() {
     var mine = sales.filter(function (s) { return s.memberId === member.id; });
     var tot = mine.reduce(function (a, s) { return a + n(s.total); }, 0);
     html += '<div class="sel-member"><div class="row"><div class="grow"><h3>' + esc(member.name) + '</h3><div class="mute">' + (member.guest ? 'לערב הזה בלבד · ' : '') + (member.yishuv ? esc(member.yishuv) + ' · ' : '') + (member.account ? 'חשבון ' + esc(member.account) + ' · ' : '') + 'הערב: <span class="total">' + money(tot) + '</span></div></div>' +
-      '<button class="btn sm" data-act="clearMember">החלפה</button></div></div>';
-    var cats = uniq(S.data.products.map(function (p) { return p.category; }));
-    cats.forEach(function (c) {
-      html += '<h2 class="sec">' + esc(c) + '</h2><div class="grid">' + S.data.products.filter(function (p) { return p.category === c; }).map(function (p) {
-        return '<button class="prod" data-sell="' + p.id + '">' + esc(p.name) + '<small>' + money(p.price) + '</small></button>';
+      '<button class="btn sm pri" data-act="finishOrder">סיום הזמנה</button></div></div>';
+    var cnt = {}; mine.forEach(function (x) { var k = x.recipeId ? 'r:' + x.recipeId : 'p:' + x.productId; cnt[k] = (cnt[k] || 0) + n(x.qty); });
+    html += sellGroups().map(function (g) {
+      return '<h2 class="sec">' + esc(g.title) + '</h2><div class="grid">' + g.items.map(function (it) {
+        var c = cnt[it.key] || 0;
+        return '<button class="prod" ' + it.attr + '>' + (c ? '<span class="cnt">' + c + '</span>' : '') + esc(it.name) + '<small>' + money(it.price) + '</small></button>';
       }).join('') + '</div>';
-    });
+    }).join('');
     html += '<div style="height:8px"></div><button class="btn block" data-act="customSale">+ פריט אחר / מחיר מיוחד</button>';
+    html += '<div style="height:8px"></div><button class="btn pri block" data-act="finishOrder">✓ סיום הזמנה של ' + esc(member.name) + ' (' + money(tot) + ')</button>';
     if (mine.length) html += '<h2 class="sec">מה ' + esc(member.name) + ' לקח/ה הערב</h2><div class="card">' + mine.map(saleLine).join('') + '</div>';
   } else {
     html += '<input id="mq" class="big" type="search" placeholder="🔍 מי קונה? חיפוש שם או מספר חשבון" value="' + esc(S.memberQ) + '" autocomplete="off">' +
@@ -529,6 +532,38 @@ function eveningView() {
   html += usageCard();
   if (S.queue.length) html += '<div class="mute" style="text-align:center">⏳ ' + S.queue.length + ' רישומים ממתינים לשליחה (יישלחו כשיחזור החיבור)</div>';
   return html;
+}
+/* מסך החיוב: כל מוצר הוא כפתור משלו (כדי לנהל מלאי), מקובץ לפי סוג ומחיר כמו באפליקציה הישנה.
+   כל קוקטייל מהמתכונים מופיע ככפתור, תחת "קוקטיילים ב-35" / "קוקטיילים ב-30" לפי המחיר שבמתכון. */
+var SELL_ORDER = ['בירות', 'שוטים', 'קוקטיילים', 'יין', 'אוכל', 'שתייה קלה'];
+function sellGroups() {
+  var groups = {}, add = function (cat, price, it) {
+    var k = cat + '|' + price; (groups[k] = groups[k] || { cat: cat, price: price, items: [] }).items.push(it);
+  };
+  S.data.recipes.filter(function (r) { return n(r.price) > 0; }).forEach(function (r) {
+    add('קוקטיילים', n(r.price), { key: 'r:' + r.id, name: r.name, price: n(r.price), attr: 'data-sell-recipe="' + r.id + '"' });
+  });
+  S.data.products.forEach(function (p) {
+    if (p.pickRecipe) return; // "קוקטייל" כללי: הוחלף בכפתור לכל קוקטייל
+    if (p.recipeId && S.data.recipes.some(function (r) { return r.id === p.recipeId && n(r.price) > 0; })) return; // כבר יש כפתור לקוקטייל
+    add(p.category || 'שונות', n(p.price), { key: 'p:' + p.id, name: p.name, price: n(p.price), attr: 'data-sell="' + p.id + '"' });
+  });
+  var rank = function (c) { var i = SELL_ORDER.indexOf(c); return i < 0 ? SELL_ORDER.length : i; };
+  return Object.keys(groups).map(function (k) { return groups[k]; }).sort(function (a, b) {
+    return rank(a.cat) - rank(b.cat) || String(a.cat).localeCompare(String(b.cat), 'he') || b.price - a.price;
+  }).map(function (g) {
+    g.items.sort(function (a, b) { return a.name.localeCompare(b.name, 'he'); });
+    g.title = g.cat + ' ב-' + g.price;
+    return g;
+  });
+}
+function finishOrder() {
+  var m = currentBuyer(); if (!m) return;
+  var tot = S.data.openSales.filter(function (s) { return s.evening === S.evening && s.status === 'open' && s.memberId === m.id; })
+    .reduce(function (a, s) { return a + n(s.total); }, 0);
+  S.memberId = ''; S.guest = null; S.memberQ = '';
+  toast('✓ ההזמנה של ' + m.name + ' נרשמה (' + money(tot) + ')');
+  render(); window.scrollTo(0, 0);
 }
 function saleLine(s) {
   return '<div class="line ' + (s._pending ? 'pending' : '') + '"><div class="grow">' + esc(s.productName) + (n(s.qty) > 1 ? ' ×' + n(s.qty) : '') +
@@ -558,6 +593,7 @@ function memberPicker() {
     .sort(function (a, b) { return (tonight[b.id] ? 1 : 0) - (tonight[a.id] ? 1 : 0) || a.name.localeCompare(b.name, 'he'); }).slice(0, 40);
   var html = list.map(function (m) { return '<button data-pick="' + esc(m.id) + '"><b>' + esc(m.name) + '</b> <span class="mute">' + esc([m.yishuv, m.account].filter(Boolean).join(' · ')) + (m.guest ? ' · לערב בלבד' : '') + (tonight[m.id] ? ' · פתוח הערב' : '') + '</span></button>'; }).join('');
   if (!list.length) html += '<div class="empty">' + (S.data.members.length ? 'לא נמצא ברשימה.' : 'רשימת הקונים עוד ריקה.') + '</div>';
+  if (S.ysh !== 'אלון') html += '<button data-act="newBuyer">➕ קונה חדש לרשימה' + (S.memberQ.trim() ? ': "' + esc(S.memberQ.trim()) + '"' : '') + ' <span class="mute">(כפר אדומים / נופי פרת, נשמר לפעם הבאה)</span></button>';
   html += '<button data-act="guest" style="border-color:var(--acc)">➕ קונה לערב הזה בלבד' + (S.memberQ.trim() ? ': "' + esc(S.memberQ.trim()) + '"' : '') + ' <span class="mute">(לא נשמר ברשימה)</span></button>';
   return html;
 }
@@ -577,13 +613,17 @@ function guestModal() {
 }
 function memberModal(m) {
   var isNew = !m || !m.id; m = m || {};
+  // באלון לא מוסיפים לרשימה (היא מרשימת התושבים). קונה חדש: רק כפר אדומים ונופי פרת
+  var ysOpts = isNew ? YISHUVIM.filter(function (y) { return y !== 'אלון'; }) : YISHUVIM;
   openModal('<h2>' + (isNew ? 'קונה חדש' : 'עריכת ' + esc(m.name)) + '</h2>' +
     '<label class="f">שם מלא / משפחה</label><input id="mm_name" value="' + esc(m.name || '') + '">' +
-    '<label class="f">יישוב</label><select id="mm_yishuv"><option value="">בחירה…</option>' + YISHUVIM.map(function (y) { return '<option' + (m.yishuv === y ? ' selected' : '') + '>' + esc(y) + '</option>'; }).join('') + '</select>' +
+    '<label class="f">יישוב</label><select id="mm_yishuv"><option value="">בחירה…</option>' + ysOpts.map(function (y) { return '<option' + (m.yishuv === y ? ' selected' : '') + '>' + esc(y) + '</option>'; }).join('') + '</select>' +
+    (isNew ? '<div class="mute">תושב/ת אלון שלא ברשימה נרשם/ת כ"קונה לערב הזה בלבד".</div>' : '') +
     '<label class="f">מספר חשבון ביישוב / מספר בית (לחיוב במזכירות)</label><input id="mm_account" value="' + esc(m.account || '') + '">' +
     '<label class="f">טלפון (לא חובה)</label><input id="mm_phone" type="tel" value="' + esc(m.phone || '') + '">' +
     '<div class="actions"><button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">שמירה</button></div>');
   $('#m_save').onclick = function () {
+    if (!$('#mm_yishuv').value) return toast('צריך לבחור יישוב', true);
     var rec = { id: m.id, version: m.version, name: $('#mm_name').value.trim(), yishuv: $('#mm_yishuv').value, account: $('#mm_account').value.trim(), phone: $('#mm_phone').value.trim() };
     this.disabled = true;
     call('saveMember', { member: rec }).then(function (x) {
@@ -598,13 +638,18 @@ function sell(productId, custom, recipeId) {
   var m = currentBuyer();
   if (!m) return;
   if (p && p.pickRecipe && recipeId === undefined) return recipePicker(p);
+  if (!p && !custom && recipeId) { // כפתור של קוקטייל ספציפי: המחיר מהמתכון
+    var rr = S.data.recipes.filter(function (x) { return x.id === recipeId; })[0]; if (!rr) return;
+    custom = { name: rr.name, price: n(rr.price), qty: 1, recipe: true };
+  }
   var rec = recipeId ? S.data.recipes.filter(function (x) { return x.id === recipeId; })[0] : null;
   var payload = { id: uuid(), evening: S.evening, qty: custom ? custom.qty : 1 };
   if (m.guest) payload.guest = { id: m.id, name: m.name, yishuv: m.yishuv, account: m.account }; else payload.memberId = m.id;
   if (rec) payload.recipeId = rec.id;
-  if (p) payload.productId = p.id; else { payload.productName = custom.name; payload.unitPrice = custom.price; }
+  if (p) payload.productId = p.id; else if (!(custom && custom.recipe)) { payload.productName = custom.name; payload.unitPrice = custom.price; }
   var local = { id: payload.id, ts: new Date().toISOString(), evening: S.evening, memberId: m.id, memberName: m.name, memberYishuv: m.yishuv || '', memberAccount: m.account || '', productName: p ? p.name + (rec && rec.name !== p.name ? ': ' + rec.name : '') : custom.name,
-    qty: payload.qty, unitPrice: p ? n(p.price) : n(custom.price), total: payload.qty * (p ? n(p.price) : n(custom.price)), user: S.data.user, status: 'open', _pending: true };
+    qty: payload.qty, unitPrice: p ? n(p.price) : n(custom.price), total: payload.qty * (p ? n(p.price) : n(custom.price)), user: S.data.user, status: 'open', _pending: true,
+    recipeId: rec ? rec.id : '', productId: p ? p.id : '' };
   S.data.openSales.push(local);
   S.queue.push({ action: 'addSale', payload: payload }); saveQueue();
   toast('נרשם: ' + local.productName + ' ל' + m.name);
@@ -665,8 +710,15 @@ function batchText(b) {
     '\n\nסה"כ: ' + money(b.total) + ' · ' + b.people + ' אנשים';
 }
 function batchCsv(b) {
-  var cell = function (v) { var s = String(v == null ? '' : v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
-  var lines = [['שם', 'יישוב', 'מספר חשבון', 'סכום', 'פירוט']].concat(b.rows.map(function (r) { return [r.name, r.yishuv || '', r.account || '', r.total, r.detail]; }));
+  // אקסל: עברית נפתחת נכון בזכות ה-BOM בהתחלה. טקסט שמתחיל ב-= + - @ לא יהפוך לנוסחה,
+  // ומספר חשבון שמתחיל ב-0 נשאר עם האפס.
+  var cell = function (v) {
+    var s = String(v == null ? '' : v);
+    if (/^[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s) && !/^="\d+"$/.test(s)) s = "'" + s;
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  var acct = function (a) { a = String(a || ''); return /^0\d+$/.test(a) ? '="' + a + '"' : a; };
+  var lines = [['שם', 'יישוב', 'מספר חשבון', 'סכום', 'פירוט']].concat(b.rows.map(function (r) { return [r.name, r.yishuv || '', acct(r.account), r.total, r.detail]; }));
   lines.push(['סה"כ', '', '', b.total, '']);
   return '\ufeff' + lines.map(function (l) { return l.map(cell).join(','); }).join('\r\n');
 }
@@ -699,7 +751,7 @@ function settingsModal(section) {
         : '<button class="btn block" data-act="pushOn">🔔 הפעלת התראות</button>') +
       '<div class="actions"><button class="btn bad" data-act="logout">יציאה</button><button class="btn pri" id="m_save">שמירה</button></div>';
   } else if (section === 'products') {
-    body = '<div class="mute">המחירים שמופיעים במסך ערב בר.</div>' + S.data.products.slice().sort(function (a, b) { return String(a.category).localeCompare(String(b.category), 'he'); }).map(function (p) {
+    body = '<div class="mute">המחירים שמופיעים במסך חיובי בר.</div>' + S.data.products.slice().sort(function (a, b) { return String(a.category).localeCompare(String(b.category), 'he'); }).map(function (p) {
       return '<div class="line"><div class="grow"><b>' + esc(p.name) + '</b> <span class="mute">' + esc(p.category) + '</span></div><span>' + money(p.price) + '</span><button class="btn sm" data-edit-product="' + p.id + '">✎</button></div>';
     }).join('') + '<div style="height:10px"></div><button class="btn block" data-edit-product="">+ מוצר חדש</button>';
   } else {
@@ -1414,7 +1466,7 @@ function closeModal(keepSettings) {
 
 /* =================== Events =================== */
 document.addEventListener('click', function (e) {
-  var t = e.target.closest('[data-tab],[data-act],[data-rcat],[data-recipe],[data-edit-recipe],[data-inv],[data-icat],[data-restock],[data-count],[data-edit-item],[data-pick],[data-sell],[data-void],[data-step],[data-sset],[data-edit-product],[data-edit-member],[data-batch],[data-dl],[data-mail],[data-wa],[data-copy],[data-ysh],[data-sheet],[data-edit-staff]');
+  var t = e.target.closest('[data-sell-recipe],[data-tab],[data-act],[data-rcat],[data-recipe],[data-edit-recipe],[data-inv],[data-icat],[data-restock],[data-count],[data-edit-item],[data-pick],[data-sell],[data-void],[data-step],[data-sset],[data-edit-product],[data-edit-member],[data-batch],[data-dl],[data-mail],[data-wa],[data-copy],[data-ysh],[data-sheet],[data-edit-staff]');
   if (!t) return;
   var d = t.dataset;
   if (d.tab) { S.tab = d.tab; store.setItem('bar_tab', d.tab); window.scrollTo(0, 0); render(); return; }
@@ -1432,6 +1484,7 @@ document.addEventListener('click', function (e) {
   if (d.sheet !== undefined) { e.preventDefault(); window.open(S.data.settings.SHIFTS_SHEET_URL, '_blank', 'noopener'); return; }
   if (d.editStaff !== undefined) { staffModal((S.data.staff || []).filter(function (x) { return x.id === d.editStaff; })[0]); return; }
   if (d.groupLink) { groupLinkModal(d.groupLink); return; }
+  if (d.sellRecipe) { sell(null, null, d.sellRecipe); return; }
   if (d.sell) { sell(d.sell); return; }
   if (d.void) { var vid = d.void; ask('לבטל את השורה?').then(function (ok) { if (ok) call('voidSale', { id: vid }).then(function (x) { S.data.openSales = S.data.openSales.filter(function (s) { return s.id !== x.id; }); render(); toast('בוטל'); }); }); return; }
   if (d.sset) { settingsModal(d.sset); return; }
@@ -1449,6 +1502,8 @@ document.addEventListener('click', function (e) {
     case 'logout': logout(); break;
     case 'newRecipe': recipeModal(); break;
     case 'newItem': itemModal(); break;
+    case 'finishOrder': finishOrder(); break;
+    case 'newBuyer': memberModal({ name: S.memberQ.trim(), yishuv: S.ysh && S.ysh !== 'אלון' ? S.ysh : '' }); break;
     case 'clearMember': S.memberId = ''; render(); setTimeout(function () { var q = $('#mq'); if (q) q.focus(); }, 30); break;
     case 'guest': guestModal(); break;
     case 'syncShifts': syncShiftsNow(); break;
