@@ -1187,7 +1187,7 @@ def parse_receipt(lines, items, learned, unit_prices=None):
             last["_q"] = True
             continue
         if any(w in t for w in SKIP_WORDS):
-            pending = None
+            pending = last = None  # שורת כמות שאחריה שייכת לשורה שדילגנו עליה
             continue
         if r["price"] is not None and (r["price"] < 0 or any(w in t for w in DISCOUNT_WORDS)):
             dw = {w for w in norm(t).split() if len(w) >= 3 and HEB_RE.search(w)}
