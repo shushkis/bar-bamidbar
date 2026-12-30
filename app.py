@@ -986,7 +986,8 @@ DATE_RE = re.compile(r"(\d{1,2})[/.](\d{1,2})[/.](\d{2,4})")
 QTY_MARKS = {"x", "X", "×", "*", "א", "%", "\u200ex", "\u200eX"}
 TOTAL_WORDS = ("סה\"כ", "סהכ", "לתשלום", "לתשלו")
 SKIP_WORDS = ("מע\"מ", "מעמ", "ויזה", "אשראי", "מזומן", "עודף", "תודה", "קופה", "קופאי", "ח.פ", "עוסק", "טל ",
-              "כרטיס", "מאסטרקארד", "ישראכרט", "אמריקן", "חשבונית", "מספר", "שקית", "פיקדון", "חיסכון", "סניף", "שעה")
+              "כרטיס", "מאסטרקארד", "ישראכרט", "אמריקן", "חשבונית", "מספר", "שקית ניילון", "שקיות", "נשיאה", "פיקדון", "פקדון",
+              "חיסכון", "סניף", "שעה", "שובר", "ללא", "לפני", "עסקה", "עיסקה", "מטבע", "אישור", "תוכנה", "כספית", "ביצוע")
 DISCOUNT_WORDS = ("הנחה", "הנחת", "מבצע", "זיכוי")
 
 
@@ -1108,16 +1109,58 @@ def pack_qty(text_val, qty, item):
     return round(qty / size, 2) if qty >= size else qty
 
 
+BARCODE_RE = re.compile(r"^\d{6,}$")
+WEIGHT_RE = re.compile(r"ק\W?ג|ק\"ג|ק'ג")
+
+
+def is_total_text(t):
+    flat = re.sub(r"[\s:.'\"|]", "", t)
+    if any(w.replace('"', "") in flat for w in TOTAL_WORDS):
+        return True
+    return fuzzy(flat[:7], "לתשלום") >= 0.6 or fuzzy(flat[:6], "סהכ") >= 0.8
+
+
+def split_row(r):
+    """מוציא מהשורה ברקוד, מחיר ליחידה וכמות (קבלה בעמודות: כמות | תיאור | מחיר | סה"כ)."""
+    words, barcode, unit, qty = [], "", None, None
+    for i, w in enumerate(r["words"]):
+        if BARCODE_RE.match(w):
+            barcode = barcode or w
+            continue
+        if PRICE_RE.match(w) and r["price"] is not None and unit is None and i >= len(r["words"]) - 2:
+            unit = to_price(w)
+            continue
+        words.append(w)
+    if words and INT_RE.match(words[0]) and int(words[0]) > 0:
+        if unit and r["price"] and abs(int(words[0]) * unit - abs(r["price"])) < 0.05:
+            qty = int(words[0])
+            words = words[1:]
+    text_val = " ".join(w for w in words if len(w) > 1 or HEB_RE.search(w) or w.isdigit()).strip(" |-.,:;")
+    return text_val, barcode, unit, qty
+
+
+def is_weight_row(text_val):
+    """'0.450 ק"ג x 8.90' - שורת משקל של מוצר שקיל (המחיר בשורה הזו, השם בשורה שלפניה)."""
+    if not WEIGHT_RE.search(text_val) and not re.search(r"\d[.,]\d{3}", text_val):
+        return False
+    heb = [w for w in text_val.split() if HEB_RE.search(w) and not WEIGHT_RE.search(w) and len(w) > 2]
+    return not heb
+
+
 def parse_receipt(lines, items, learned, unit_prices=None):
+    """מוציא מהקבלה רק מוצרים ומחיר סופי לכל מוצר (אחרי הנחות), וסה"כ. פרטי החנות לא נדרשים.
+    שורות זהות (קבלה שמדפיסה שורה לכל יחידה) מתאחדות לשורה אחת עם כמות."""
     unit_prices = unit_prices or {}
     rows = ocr_rows(lines)
     byid = {i["_id"]: i for i in items}
-    store, date, total, out_lines = "", "", "", []
-    last = None  # שורת המוצר האחרונה, שאליה שייכת שורת "כמות X מחיר" שאחריה
+    date, total, prods = "", "", []
+    pending = None  # שם בלי מחיר, שאולי שורת משקל אחריו משלימה
+    last = None
+    seen_prices = {}
     for r in rows:
         t = r["text"]
-        if not store and HEB_RE.search(t) and r["price"] is None:
-            store = re.sub(r"\s*-\s*$", "", t)[:60]
+        if r["price"] is not None and r["price"] > 0:
+            seen_prices[r["price"]] = seen_prices.get(r["price"], 0) + 1
         if not date:
             m = DATE_RE.search(t)
             if m:
@@ -1125,44 +1168,81 @@ def parse_receipt(lines, items, learned, unit_prices=None):
                 y = y + 2000 if y < 100 else y
                 if 1 <= d <= 31 and 1 <= mo <= 12:
                     date = f"{y:04d}-{mo:02d}-{d:02d}"
-        if is_qty_row(r):
-            if last is not None and not last.get("_q"):
-                last["qty"], _ = qty_from_row(r, last["price"] or None)
-                last["_q"] = True
-            last = None
-            continue
-        last = None
-        if any(w in t for w in TOTAL_WORDS) and r["price"] is not None:
-            if total == "":
-                total = clean_num(r["price"])
-            continue
         if total != "":
-            continue  # אחרי הסה"כ באים מע"מ ותשלום, לא מוצרים
-        if not HEB_RE.search(t) or any(w in t for w in SKIP_WORDS) or len(norm(t)) < 3:
+            continue  # אחרי הסה"כ באים תשלום ומע"מ, לא מוצרים
+        if r["price"] is not None and is_total_text(t) and HEB_RE.search(t):
+            total = clean_num(r["price"])
+            continue
+        text_val, barcode, unit, qty = split_row(r)
+        if r["price"] is not None and is_weight_row(text_val):
+            if pending is not None:
+                w = re.findall(r"\d+[.,]\d{3}", text_val)
+                last = {"text": pending["text"], "barcode": pending["barcode"], "qty": clean_num(to_price(w[0])) if w else 1,
+                        "price": clean_num(r["price"]), "weighed": True}
+                prods.append(last)
+            pending = None
+            continue
+        if is_qty_row(r) and last is not None and not last.get("_q") and r["price"] is None:
+            last["qty"], _ = qty_from_row(r, last["price"] or None)
+            last["_q"] = True
+            continue
+        if any(w in t for w in SKIP_WORDS):
+            pending = None
+            continue
+        if r["price"] is not None and (r["price"] < 0 or any(w in t for w in DISCOUNT_WORDS)):
+            dw = {w for w in norm(t).split() if len(w) >= 3 and HEB_RE.search(w)}
+            tgt = next((p for p in reversed(prods[-4:]) if dw & set(norm(p["text"]).split())), last)
+            if tgt is not None and tgt["price"] != "":
+                tgt["price"] = round(tgt["price"] - abs(r["price"]), 2)  # הנחה: מורידים מהמוצר שאליו היא שייכת
+            continue
+        if not HEB_RE.search(text_val) or len(norm(text_val)) < 3:
             continue
         if r["price"] is None:
-            # שורה בלי מחיר (קבלה מקומטת שובשה לשורות): נכנסת רק אם היא דומה לפריט מלאי
-            if not any(w in t for w in DISCOUNT_WORDS + TOTAL_WORDS) and receipt_match(t, items, learned):
-                last = {"text": t, "qty": 1, "price": "", "itemId": ""}
-                out_lines.append(last)
+            pending = {"text": text_val, "barcode": barcode}
             continue
-        if any(w in t for w in DISCOUNT_WORDS) or r["price"] < 0:
-            continue  # הנחה: לא משנה מלאי (נכללת בסה"כ)
-        last = {"text": t, "qty": 1, "price": clean_num(r["price"]), "itemId": ""}
-        out_lines.append(last)
+        pending = None
+        if r["price"] < 0.5:
+            continue  # פיקדון בודד (0.30) שנקרא משובש
+        last = {"text": text_val, "barcode": barcode, "qty": qty or 1, "price": clean_num(r["price"]), "_q": bool(qty)}
+        prods.append(last)
+    if total == "":
+        rep = [p for p, c in seen_prices.items() if c >= 2 and p >= 20]
+        if rep:
+            total = clean_num(max(rep))  # הסה"כ מודפס כמה פעמים (לתשלום, אשראי, סכום עסקה)
+    # איחוד שורות זהות: לפי ברקוד, ואם אין, לפי טקסט דומה
+    merged = []
+    for p in prods:
+        key = p.get("barcode") or norm(p["text"])
+        hit = None
+        for m in merged:
+            if (p.get("barcode") and m.get("barcode") == p["barcode"]) or \
+               (not p.get("weighed") and not m.get("weighed") and fuzzy(norm(m["text"]), norm(p["text"])) >= 0.85
+                and (not p.get("barcode") or not m.get("barcode"))):
+                hit = m
+                break
+        if hit and not p.get("weighed"):
+            hit["qty"] = clean_num(num(hit["qty"]) + num(p["qty"]))
+            hit["price"] = round(num(hit["price"]) + num(p["price"]), 2)
+            hit["_q"] = True
+        else:
+            merged.append(dict(p, _key=key))
     res = []
-    for ln in out_lines:
+    for ln in merged:
         got_qty = ln.pop("_q", False)
-        if ln["qty"]:
-            ln["itemId"] = receipt_match(ln["text"], items, learned) or ""
-            up = unit_prices.get(ln["itemId"])
-            q = ln["price"] / up if (not got_qty and up and ln["price"]) else 0
-            if q >= 1.5 and abs(q - round(q)) < 0.08:
-                ln["qty"] = int(round(q))  # אין שורת כמות: לפי המחיר ליחידת מלאי בקבלות קודמות
-            else:
-                ln["qty"] = clean_num(pack_qty(ln["text"], ln["qty"], byid.get(ln["itemId"])))
+        weighed = ln.pop("weighed", False)
+        ln.pop("_key", None)
+        ln.pop("barcode", None)
+        ln["itemId"] = receipt_match(ln["text"], items, learned) or ""
+        if weighed:
+            ln["qty"] = 1
+        up = unit_prices.get(ln["itemId"])
+        q = ln["price"] / up if (not got_qty and up and ln["price"]) else 0
+        if q >= 1.5 and abs(q - round(q)) < 0.08:
+            ln["qty"] = int(round(q))  # אין שורת כמות: לפי המחיר ליחידת מלאי בקבלות קודמות
+        else:
+            ln["qty"] = clean_num(pack_qty(ln["text"], ln["qty"], byid.get(ln["itemId"])))
         res.append(ln)
-    return {"store": store, "date": date, "total": total, "lines": res}
+    return {"store": "", "date": date, "total": total, "lines": res}
 
 
 def learned_matches(db):

@@ -903,6 +903,162 @@ function compressImage(file, maxSide, quality) {
     img.src = url;
   });
 }
+/* הכנת צילום קבלה לקריאה: חותך את הנייר מהרקע (שולחן וכו'), מגדיל כך שהאותיות גדולות מספיק,
+   ומנקה צללים וקמטים (חלוקה ברקע מטושטש). קבלה ארוכה וצרה מצולמת כך שהטקסט זעיר בתמונה המלאה. */
+function prepReceipt(file, opt) {
+  opt = opt || {};
+  return new Promise(function (resolve, reject) {
+    var img = new Image(), url = URL.createObjectURL(file);
+    img.onload = function () {
+      URL.revokeObjectURL(url);
+      var sc0 = Math.min(1, 4200 / Math.max(img.width, img.height));
+      var W = Math.round(img.width * sc0), H = Math.round(img.height * sc0);
+      var c = document.createElement('canvas'); c.width = W; c.height = H;
+      var g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, W, H);
+      var d = g.getImageData(0, 0, W, H).data;
+      // 1. איפה הנייר: פיקסלים בהירים ולא צבעוניים
+      var colW = new Float32Array(W), rowW = new Float32Array(H), step = 2;
+      for (var y = 0; y < H; y += step) for (var x = 0; x < W; x++) {
+        var i = (y * W + x) * 4, r = d[i], gg = d[i + 1], b = d[i + 2];
+        var mx = Math.max(r, gg, b), mn = Math.min(r, gg, b);
+        if (mn > 115 && mx - mn < 32) { colW[x]++; rowW[y]++; }
+      }
+      function span(arr, n, total) {
+        var mxv = 0; for (var q = 0; q < n; q++) if (arr[q] > mxv) mxv = arr[q];
+        var best = [0, n - 1], bl = 0, st = -1, thr = mxv * 0.45;
+        for (var k = 0; k <= n; k++) {
+          var on = k < n && arr[k] > thr;
+          if (on && st < 0) st = k;
+          if (!on && st >= 0) { if (k - st > bl) { bl = k - st; best = [st, k - 1]; } st = -1; }
+        }
+        return bl > n * 0.12 ? best : [0, n - 1];
+      }
+      var cs = span(colW, W, H);
+      var rowW2 = new Float32Array(H);
+      for (y = 0; y < H; y++) for (x = cs[0]; x <= cs[1]; x += step) {
+        i = (y * W + x) * 4; r = d[i]; gg = d[i + 1]; b = d[i + 2];
+        mx = Math.max(r, gg, b); mn = Math.min(r, gg, b);
+        if (mn > 115 && mx - mn < 32) rowW2[y]++;
+      }
+      var rs = span(rowW2, H, cs[1] - cs[0] + 1);
+      var pad = Math.round((cs[1] - cs[0]) * 0.01);
+      var x0 = Math.max(0, cs[0] - pad), x1 = Math.min(W - 1, cs[1] + pad), y0 = Math.max(0, rs[0] - pad), y1 = Math.min(H - 1, rs[1] + pad);
+      var cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+      // 2. גודל: רוחב הנייר כ-1700 פיקסלים (מגדיל עד פי 2.5), בלי לעבור 9000 לגובה
+      var sc = Math.min(2.5, (opt.width || 1700) / cw, 9000 / ch);
+      var OW = Math.round(cw * sc), OH = Math.round(ch * sc);
+      var o = document.createElement('canvas'); o.width = OW; o.height = OH;
+      var og = o.getContext('2d', { willReadFrequently: true });
+      og.imageSmoothingQuality = 'high'; if (opt.blur) og.filter = 'blur(' + opt.blur + 'px)'; og.drawImage(c, x0, y0, cw, ch, 0, 0, OW, OH); og.filter = 'none';
+      // 3. רקע מטושטש בהקטנה (פי 16) וחלוקה בו: מעלים צללים וקמטים
+      var bw = Math.max(1, Math.round(OW / 16)), bh = Math.max(1, Math.round(OH / 16));
+      var bc = document.createElement('canvas'); bc.width = bw; bc.height = bh;
+      var bg = bc.getContext('2d', { willReadFrequently: true }); bg.filter = 'blur(3px)'; bg.drawImage(o, 0, 0, bw, bh);
+      var bd = bg.getImageData(0, 0, bw, bh).data;
+      var od = og.getImageData(0, 0, OW, OH), p = od.data;
+      for (y = 0; y < OH; y++) {
+        var by = Math.min(bh - 1, (y / 16) | 0);
+        for (x = 0; x < OW; x++) {
+          var bx = Math.min(bw - 1, (x / 16) | 0), j = (y * OW + x) * 4, k2 = (by * bw + bx) * 4;
+          var gray = 0.3 * p[j] + 0.59 * p[j + 1] + 0.11 * p[j + 2];
+          var back = Math.max(60, 0.3 * bd[k2] + 0.59 * bd[k2 + 1] + 0.11 * bd[k2 + 2]);
+          var v = Math.min(255, gray / back * 255);
+          var rr = Math.min(1, gray / back / 0.97); v = opt.gamma ? 255 * Math.pow(rr, opt.gamma) : (rr > 0.97 ? 255 : Math.max(0, (rr * 255 - 90) * 255 / 157));
+          p[j] = p[j + 1] = p[j + 2] = v;
+        }
+      }
+      og.putImageData(od, 0, 0);
+      resolve(opt.whole ? o.toDataURL('image/png') : stripsOf(o, od.data, OW, OH, opt));
+    };
+    img.onerror = function () { reject(new Error('לא הצלחתי לפתוח את התמונה')); };
+    img.src = url;
+  });
+}
+/* קבלה ארוכה מתעקמת: חותכים לרצועות, ומיישרים כל רצועה לפי הזווית שבה השורות הכי "חדות". */
+var STRIP_H = 900, STRIP_OV = 110;
+function stripAngle(px, W, y0, y1) {
+  var pts = [];
+  for (var y = y0; y < y1; y += 2) for (var x = Math.round(W * 0.08); x < W * 0.92; x += 3) if (px[(y * W + x) * 4] < 185) pts.push(x, y - y0);
+  if (pts.length < 200) return 0;
+  var best = 0, bestS = -1, h = y1 - y0;
+  for (var a = -8; a <= 8.01; a += 0.25) {
+    var t = Math.tan(a * Math.PI / 180), bins = new Float32Array(Math.ceil((h + W * 0.15) / 3) + 2), off = W * 0.07, s = 0;
+    for (var k = 0; k < pts.length; k += 2) { var b = Math.round((pts[k + 1] - pts[k] * t + off) / 3); if (b >= 0 && b < bins.length) bins[b]++; }
+    for (k = 0; k < bins.length; k++) s += bins[k] * bins[k];
+    if (s > bestS) { bestS = s; best = a; }
+  }
+  return best;
+}
+/* יישור שורות עקומות: מחלקים את הרצועה לעמודות צרות, ומזיזים כל עמודה למעלה/למטה כך שהשורות
+   שלה מתיישרות עם העמודה שלידה (התאמת פרופיל הדיו). מתקן גם הטיה וגם נייר מעוקל. */
+function stripShifts(px, W, y0, y1) {
+  var B = 14, bw = Math.floor(W / B), h = y1 - y0, prof = [], ink = [];
+  for (var b = 0; b < B; b++) {
+    var p = new Float32Array(h), tot = 0;
+    for (var y = 0; y < h; y++) { var row = (y0 + y) * W, sum = 0; for (var x = b * bw; x < (b + 1) * bw; x += 2) sum += 255 - px[(row + x) * 4]; p[y] = sum; tot += sum; }
+    var q = new Float32Array(h); // החלקה קלה
+    for (y = 2; y < h - 2; y++) q[y] = (p[y - 2] + p[y - 1] + p[y] + p[y + 1] + p[y + 2]) / 5;
+    prof.push(q); ink.push(tot / h);
+  }
+  var maxInk = Math.max.apply(null, ink), ok = ink.map(function (v) { return v > maxInk * 0.15; });
+  var R = 16; // הזזה של כל עמודה ביחס לקודמת "הטובה"
+  var shift = new Array(B).fill(null), ref = -1;
+  for (b = 0; b < B; b++) {
+    if (!ok[b]) continue;
+    if (ref < 0) { shift[b] = 0; ref = b; continue; }
+    var best = 0, bestS = -Infinity, a = prof[ref], c = prof[b], lim = Math.min(R * (b - ref), 60);
+    for (var d = -lim; d <= lim; d++) {
+      var sc = 0; for (y = 130; y < h - 130; y += 2) sc += a[y] * c[y + d];
+      if (sc > bestS) { bestS = sc; best = d; }
+    }
+    shift[b] = shift[ref] + best; ref = b;
+  }
+  // עמודות ריקות: ממשיכים מהשכנות
+  var known = []; for (b = 0; b < B; b++) if (shift[b] !== null) known.push(b);
+  if (!known.length) return { bw: bw, shift: new Array(B).fill(0) };
+  for (b = 0; b < B; b++) if (shift[b] === null) {
+    var lo = null, hi = null;
+    known.forEach(function (k) { if (k < b) lo = k; if (k > b && hi === null) hi = k; });
+    shift[b] = lo === null ? shift[hi] : hi === null ? shift[lo] : shift[lo] + (shift[hi] - shift[lo]) * (b - lo) / (hi - lo);
+  }
+  // החלקה: מתאימים עקומה ריבועית (נייר מתעקם בצורה חלקה) לפי עמודות עם הרבה דיו
+  var S = [0, 0, 0, 0, 0], T = [0, 0, 0];
+  for (b = 0; b < B; b++) if (ok[b]) {
+    var xx = (b - B / 2) / B, wgt = ink[b];
+    S[0] += wgt; S[1] += wgt * xx; S[2] += wgt * xx * xx; S[3] += wgt * xx * xx * xx; S[4] += wgt * xx * xx * xx * xx;
+    T[0] += wgt * shift[b]; T[1] += wgt * xx * shift[b]; T[2] += wgt * xx * xx * shift[b];
+  }
+  var M = [[S[0], S[1], S[2]], [S[1], S[2], S[3]], [S[2], S[3], S[4]]];
+  var det = function (m) { return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]); };
+  var D = det(M);
+  if (known.length >= 4 && Math.abs(D) > 1e-9) {
+    var co = [0, 1, 2].map(function (k) { var m = M.map(function (r, i) { var r2 = r.slice(); r2[k] = T[i]; return r2; }); return det(m) / D; });
+    for (b = 0; b < B; b++) { var x2 = (b - B / 2) / B; shift[b] = co[0] + co[1] * x2 + co[2] * x2 * x2; }
+  }
+  var mid = shift.slice().sort(function (x, y) { return x - y; })[B >> 1];
+  return { bw: bw, shift: shift.map(function (v) { return v - mid; }) };
+}
+function stripsOf(canvas, px, W, H, opt) {
+  var out = [];
+  function render(y, y1, sh, pad) {
+    var c = document.createElement('canvas'); c.width = W; c.height = (y1 - y) + pad * 2;
+    var g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    for (var x = 0; x < W; x += 2) {
+      var f = x / sh.bw - 0.5, b0 = Math.max(0, Math.min(sh.shift.length - 1, Math.floor(f))), b1 = Math.min(sh.shift.length - 1, b0 + 1);
+      var t = Math.max(0, Math.min(1, f - b0)), d = sh.shift[b0] * (1 - t) + sh.shift[b1] * t;
+      g.drawImage(canvas, x, y, 2, y1 - y, x, pad - d, 2, y1 - y);
+    }
+    return c.toDataURL('image/png');
+  }
+  for (var y = 0; y < H; y += STRIP_H - STRIP_OV) {
+    var y1 = Math.min(H, y + STRIP_H), pad = 130, sh = stripShifts(px, W, y, y1);
+    var bent = Math.max.apply(null, sh.shift.map(Math.abs)) > 6;
+    out.push({ url: render(y, y1, { bw: W, shift: [0, 0] }, pad), alt: bent && !(opt && opt.flat) ? render(y, y1, sh, pad) : null,
+      top: pad, bottom: pad + (y1 - y), first: y === 0, last: y1 >= H });
+    if (y1 >= H) break;
+  }
+  return out;
+}
 /* קריאת הקבלה בחינם, בתוך הטלפון (Tesseract, עברית + אנגלית). הקבצים נטענים פעם אחת ונשמרים. */
 var OCR = location.origin + '/ocr/v6/', ocrWorker = null;
 function loadScript(src) {
@@ -923,14 +1079,30 @@ function getOcr(onProgress) {
   ocrWorker.catch(function () { ocrWorker = null; });
   return ocrWorker;
 }
-function ocrReceipt(dataUrl, onProgress) {
-  return getOcr(onProgress).then(function (w) { return w.recognize(dataUrl, {}, { blocks: true, text: false }); }).then(function (r) {
-    var lines = [];
-    (r.data.blocks || []).forEach(function (b) { b.paragraphs.forEach(function (p) { p.lines.forEach(function (l) {
-      lines.push({ words: l.words.map(function (w) { return { t: w.text, x0: w.bbox.x0, x1: w.bbox.x1 }; }) });
-    }); }); });
-    return lines;
-  });
+function ocrReceipt(src, onProgress) {
+  var strips = typeof src === 'string' ? [{ url: src, first: true, last: true }] : src, lines = [];
+  var steps = strips.reduce(function (n, st) { return n + (st.alt ? 2 : 1); }, 0), done = 0;
+  return getOcr(onProgress).then(function (w) {
+    function rec(url) {
+      if (onProgress) onProgress({ status: 'recognizing text', progress: done / steps });
+      return w.recognize(url, {}, { blocks: true, text: false }).then(function (r) { done++; return r; });
+    }
+    return strips.reduce(function (pr, st) {
+      return pr.then(function () { return rec(st.url); }).then(function (r) {
+        // רצועה עקומה: קוראים גם את הגרסה המיושרת ולוקחים את הקריאה הבטוחה יותר
+        return st.alt ? rec(st.alt).then(function (r2) { return r2.data.confidence > r.data.confidence ? r2 : r; }) : r;
+      }).then(function (r) {
+        var half = STRIP_OV / 2;
+        (r.data.blocks || []).forEach(function (b) { b.paragraphs.forEach(function (p) { p.lines.forEach(function (l) {
+          var cy = (l.bbox.y0 + l.bbox.y1) / 2;
+          // רצועות חופפות: כל שורה נלקחת רק מהרצועה שבה היא לא בשוליים
+          if (!st.first && cy < st.top + half) return;
+          if (!st.last && cy > st.bottom - half) return;
+          lines.push({ words: l.words.map(function (w) { return { t: w.text, x0: w.bbox.x0, x1: w.bbox.x1 }; }) });
+        }); }); });
+      });
+    }, Promise.resolve());
+  }).then(function () { return lines; });
 }
 function receiptStart() {
   openModal('<h2>📷 סריקת קבלה</h2><div class="mute">כדי שהקריאה תצליח: מיישרים את הקבלה על השולחן, מצלמים ישר מלמעלה באור טוב, והקבלה ממלאת את התמונה. אחרי הקריאה בודקים ומאשרים לפני שהמלאי מתעדכן.</div>' +
@@ -948,52 +1120,73 @@ function receiptStart() {
       if (m.status === 'recognizing text') st.textContent = '⏳ קורא את הקבלה… ' + Math.round(m.progress * 100) + '%';
       else if (/load/.test(m.status)) st.textContent = '⏳ טוען את קורא הקבלות (רק בפעם הראשונה, כ-9MB)…';
     };
-    compressImage(f, 1600, 0.72).then(function (img) { image = img; return compressImage(f, 2200, 0.9); })
-      .then(function (big) { return ocrReceipt(big, progress); })
-      .then(function (lines) { st.textContent = '⏳ מתאים למלאי…'; return call('parseReceipt', { lines: lines }, { silent: true }); })
-      .then(function (res) {
-        if (!res.lines.length) res.lines = [];
-        res.note = res.lines.length ? '' : 'לא זיהיתי שורות. אפשר למלא ידנית או לצלם שוב.';
-        receiptReview(res, image);
-      }, function (e) {
+    readReceiptPhoto(f, progress, []).then(function (r) { image = r.image; receiptReview(r.res, image, r.lines); }, function (e) {
         st.innerHTML = esc(e.message || 'הקריאה נכשלה') + '<br>אפשר להמשיך ידנית:';
         if (image) $('#rc_manual').onclick = function () { receiptReview({ store: '', total: '', lines: [] }, image); };
       });
   };
 }
-function receiptReview(res, image) {
+/* צילום אחד (או עוד חלק של קבלה ארוכה): חותכים, מיישרים, קוראים, ומפרקים יחד עם החלקים הקודמים */
+function readReceiptPhoto(f, progress, prevLines) {
+  var image, lines;
+  return compressImage(f, 1600, 0.72).then(function (img) { image = img; return prepReceipt(f); })
+    .then(function (strips) { return ocrReceipt(strips, progress); })
+    .then(function (ls) { lines = prevLines.concat(ls); if (progress) progress({ status: 'matching' }); return call('parseReceipt', { lines: lines }, { silent: true }); })
+    .then(function (res) {
+      res.note = res.lines.length ? '' : 'לא זיהיתי מוצרים. אפשר לצלם שוב קרוב יותר, או למלא ידנית.';
+      return { image: image, lines: lines, res: res };
+    });
+}
+function receiptReview(res, image, ocrLines) {
   var opts = S.data.inventory.slice().sort(function (a, b) { return a.name.localeCompare(b.name, 'he'); });
   var free = (S.data.shoplist || []).filter(function (f) { return !f.done; });
   var lineRow = function (l, i) {
-    return '<div class="card" style="padding:10px" data-rline="' + i + '"><div class="mute">' + esc(l.text || 'שורה ידנית') + (l.price !== '' && l.price != null ? ' · ' + money(l.price) : '') + '</div>' +
+    return '<div class="card" style="padding:10px" data-rline="' + i + '"><div class="row"><input class="rl-text" style="flex:3" placeholder="מוצר" value="' + esc(l.text || '') + '">' +
+      '<input class="rl-price" type="number" inputmode="decimal" style="flex:1.2" placeholder="₪ סופי" value="' + esc(l.price == null ? '' : l.price) + '"><button class="btn sm rl-del" aria-label="מחיקת שורה">✕</button></div>' +
       '<div class="row" style="margin-top:6px"><select class="rl-item" style="flex:2"><option value="">לא במלאי</option>' + opts.map(function (o) { return '<option value="' + esc(o.id) + '"' + (o.id === l.itemId ? ' selected' : '') + '>' + esc(o.name) + '</option>'; }).join('') +
-      '</select><input class="rl-qty" type="number" inputmode="decimal" style="flex:1" value="' + esc(l.qty || 1) + '"><input class="rl-price" type="hidden" value="' + esc(l.price == null ? '' : l.price) + '"><input class="rl-text" type="hidden" value="' + esc(l.text || '') + '"></div></div>';
+      '</select><input class="rl-qty" type="number" inputmode="decimal" step="0.5" style="flex:1" value="' + esc(l.qty || 1) + '"></div></div>';
   };
   var lines = res.lines.length ? res.lines : [{ text: '', qty: 1, itemId: '' }];
   openModal('<h2>אישור הקבלה</h2>' + (image ? '<img src="' + image + '" style="width:100%;max-height:180px;object-fit:cover;border-radius:12px;margin-bottom:8px">' : '') +
-    '<div class="two"><div><label class="f">חנות</label><input id="rc_store" value="' + esc(res.store || '') + '"></div><div><label class="f">סה"כ ₪</label><input id="rc_total" type="number" inputmode="decimal" value="' + esc(res.total == null ? '' : res.total) + '"></div></div>' +
-    (res.note ? '<div class="alert">' + esc(res.note) + '</div>' : '') + '<label class="f">שורות (לבדוק התאמה וכמות ביחידות מלאי. מה שתתקנו כאן, האפליקציה תזכור לפעם הבאה)</label><div id="rc_lines">' + lines.map(lineRow).join('') + '</div>' +
-    '<button class="btn sm" id="rc_add">+ שורה</button>' +
+    '<label class="f">סה"כ ששולם ₪</label><input id="rc_total" type="number" inputmode="decimal" value="' + esc(res.total == null ? '' : res.total) + '">' +
+    '<div class="mute" id="rc_sum" style="margin-top:4px"></div>' +
+    (res.note ? '<div class="alert">' + esc(res.note) + '</div>' : '') + '<label class="f">מוצרים ומחיר סופי (אחרי הנחה). לבדוק, לתקן ולבחור פריט מלאי וכמות ביחידות מלאי. מה שתתקנו, האפליקציה תזכור לפעם הבאה</label><div id="rc_lines">' + lines.map(lineRow).join('') + '</div>' +
+    '<div class="row"><button class="btn sm" id="rc_add">+ שורה</button>' + (ocrLines ? '<label class="btn sm">📷 עוד חלק מהקבלה<input id="rc_more" type="file" accept="image/*" capture="environment" style="display:none"></label>' : '') + '</div>' +
+    (ocrLines ? '<div class="mute" id="rc_more_st" style="margin-top:4px">קבלה ארוכה? צלמו אותה בחלקים, כל חלק מקרוב, בלי לחזור על שורות.</div>' : '') +
     (free.length ? '<label class="f">לסמן כנקנה מהרשימה החופשית</label>' + free.map(function (f) { return '<label class="line"><input type="checkbox" class="rc-free" value="' + f.id + '" style="width:22px;height:22px"><span>' + esc(f.text) + '</span></label>'; }).join('') : '') +
     '<div class="actions"><button class="btn" data-act="close">ביטול</button><button class="btn pri" id="m_save">עדכון המלאי</button></div>');
   var tpl = lineRow({ text: '', qty: 1, itemId: '' }, 999);
+  var sumUp = function () {
+    var tot = 0; document.querySelectorAll('.rl-price').forEach(function (x) { tot += n(x.value); });
+    var paid = n($('#rc_total').value), el = $('#rc_sum'); if (!el) return;
+    el.textContent = 'סכום המוצרים: ' + money(Math.round(tot * 100) / 100) + (paid && Math.abs(paid - tot) > 0.5 ? ' (חסרים ' + money(Math.round((paid - tot) * 100) / 100) + ' מול הסה"כ, כנראה שורות שלא נקראו)' : '');
+  };
+  $('#rc_lines').addEventListener('input', sumUp); $('#rc_total').oninput = sumUp; sumUp();
+  $('#rc_lines').addEventListener('click', function (e) { var b = e.target.closest('.rl-del'); if (b) { b.closest('[data-rline]').remove(); sumUp(); } });
   $('#rc_add').onclick = function () { $('#rc_lines').insertAdjacentHTML('beforeend', tpl); };
+  if (ocrLines) $('#rc_more').onchange = function () {
+    var f = this.files[0]; if (!f) return; var st = $('#rc_more_st');
+    readReceiptPhoto(f, function (m) { if (st && m.status === 'recognizing text') st.textContent = '⏳ קורא את החלק הנוסף… ' + Math.round(m.progress * 100) + '%'; }, ocrLines)
+      .then(function (r) { receiptReview(r.res, image, r.lines); }, function (e) { if (st) st.textContent = e.message || 'הקריאה נכשלה'; });
+  };
   $('#m_save').onclick = function () {
     var ls = Array.prototype.map.call(document.querySelectorAll('[data-rline]'), function (c) {
       return { itemId: c.querySelector('.rl-item').value, qty: n(c.querySelector('.rl-qty').value), price: c.querySelector('.rl-price').value, text: c.querySelector('.rl-text').value };
     });
     var shopDone = Array.prototype.map.call(document.querySelectorAll('.rc-free:checked'), function (x) { return x.value; });
     this.disabled = true;
-    var payload = { id: uuid(), store: $('#rc_store').value, total: $('#rc_total').value, lines: ls, shopDone: shopDone, image: image };
+    var payload = { id: uuid(), store: '', total: $('#rc_total').value, lines: ls, shopDone: shopDone, image: image };
     call('applyReceipt', payload).then(function (rec) {
       rec.image = image; S.lastReceipt = rec; return load(true).then(function () { receiptDone(rec); });
     }, enableSave);
   };
 }
 function receiptText(rec) {
-  return '🧾 קנייה לבר - ' + (rec.store || '') + ' (' + heDate(String(rec.ts).slice(0, 10)) + ')\n' +
+  return '🧾 קנייה לבר (' + heDate(String(rec.ts).slice(0, 10)) + ')\n' +
     (rec.total !== '' && rec.total != null ? 'סה"כ: ' + money(rec.total) + '\n' : '') +
-    rec.applied.map(function (a) { return '• ' + a.name + ' +' + a.qty; }).join('\n') + '\nקנה/תה: ' + rec.user;
+    (rec.lines || []).filter(function (l) { return l.text || l.itemId; }).map(function (l) {
+      return '• ' + (l.text || '') + (l.price !== '' && l.price != null ? ': ' + money(l.price) : '');
+    }).join('\n') + '\nקנה/תה: ' + rec.user;
 }
 function receiptDone(rec) {
   openModal('<h2>✓ המלאי עודכן</h2>' + rec.applied.map(function (a) { return '<div class="line"><span class="grow">' + esc(a.name) + '</span><b>+' + a.qty + '</b><span class="mute">עכשיו ' + fmt(a.after) + '</span></div>'; }).join('') +

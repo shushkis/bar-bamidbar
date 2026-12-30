@@ -1,5 +1,5 @@
 // Service worker: keeps the app shell available offline, and shows push notifications.
-const CACHE = 'bar-shell-v5';
+const CACHE = 'bar-shell-v6';
 const OCR_CACHE = 'bar-ocr-v6'; // קבצי קריאת הקבלות (גדולים, לא משתנים)
 const SHELL = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())); });
