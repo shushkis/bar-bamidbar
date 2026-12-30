@@ -28,9 +28,12 @@ from fastapi.responses import JSONResponse
 from pymongo import MongoClient, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 TZ = ZoneInfo("Asia/Jerusalem")
 SEED = json.loads((Path(__file__).parent / "seed.json").read_text(encoding="utf-8"))
+# מתכוני הבר מקובץ "cocktail cards" שאלי שלח ב-30.12.2026. אלה המתכונים היחידים באפליקציה.
+COCKTAILS = json.loads((Path(__file__).parent / "cocktails.json").read_text(encoding="utf-8"))
+COCKTAILS_SOURCE = "cards-2026-12-30"
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -255,7 +258,10 @@ def a_save_recipe(db, s, p, user):
         raise AppError("VALIDATION", "חסר שם לקוקטייל")
     if "uses" in r:
         r["uses"] = clean_uses(r["uses"])
-    return upsert(db, "recipes", r, user, ["name", "category", "glass", "ingredients", "method", "garnish", "tags", "uses"])
+    if "shake" in r:
+        r["shake"] = bool(r["shake"])
+    return upsert(db, "recipes", r, user, ["name", "nameEn", "category", "glass", "ingredients", "method", "garnish", "tags",
+                                           "taste", "shake", "price", "uses"], numeric=("price",))
 
 
 def a_save_item(db, s, p, user):
@@ -490,7 +496,7 @@ def a_save_settings(db, s, p, user):
 
 # ---------------------------------------------------------------- migrations
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # גודל יחידת מלאי: כמה "יחידות בסיס" יש ביחידה אחת (מ"ל בבקבוק, בקבוקים במארז)
 DEFAULT_SIZES = [
@@ -536,6 +542,8 @@ def migrate(db, settings):
         migrate_v2(db)
     if old < 3:
         migrate_v3(db)
+    if old < 4:
+        migrate_v4(db)
     return db.settings.find_one({"_id": "main"})
 
 
@@ -548,6 +556,57 @@ def migrate_v3(db):
         cat = next((c for k, c in CATEGORY_RULES if k in it.get("name", "")), None)
         if cat and cat != it.get("category"):
             db.inventory.update_one({"_id": it["_id"]}, {"$set": {"category": cat}, "$inc": {"version": 1}})
+
+
+def cocktail_uses(c, items):
+    """ממיר [מפתח, מ"ל] לקישורי מלאי. מרכיב שאין לו פריט במלאי (מיץ לימון, מי סוכר, סודה...) לא נכנס."""
+    uses = []
+    for key, amt in c.get("uses", []):
+        k = norm(key)
+        cands = [i for i in items if k in norm(i.get("name", ""))]
+        if not cands:
+            continue
+        it = sorted(cands, key=lambda i: len(i.get("name", "")))[0]
+        if it.get("sizeLabel") == "פחית":
+            amt = round(amt / 250, 2)
+        uses.append({"itemId": it["_id"], "amount": clean_num(amt)})
+    return uses
+
+
+def cocktail_doc(c, items, user="מתכוני הבר"):
+    return {"_id": new_id(), "name": c["name"], "nameEn": c.get("nameEn", ""), "category": c.get("category", ""),
+            "glass": "", "ingredients": c.get("ingredients", ""), "method": c.get("method", ""),
+            "garnish": c.get("garnish", ""), "tags": c.get("taste", ""), "taste": c.get("taste", ""),
+            "shake": bool(c.get("shake")), "price": c.get("price", 35), "uses": cocktail_uses(c, items), "source": COCKTAILS_SOURCE,
+            "active": True, "version": 1, "updatedAt": now_iso(), "updatedBy": user}
+
+
+# מוצר בקופה שהיה מקושר למתכון ישן → המתכון החדש שמחליף אותו
+RELINK = {"ג'ין טוניק": "ג'ין וטוניק"}
+
+
+def migrate_v4(db):
+    """מחליף את כל המתכונים במתכונים מהקובץ. הישנים לא נמחקים: מסומנים לא פעילים ונשמרים בעותק
+    ב-recipes_archive, כך שמכירות עבר וההורדה מהמלאי שלהן לא משתנים, ואפשר להחזיר."""
+    stamp = now_iso()
+    old = list(db.recipes.find({"source": {"$ne": COCKTAILS_SOURCE}}))
+    for r in old:
+        db.recipes_archive.update_one({"_id": r["_id"]}, {"$setOnInsert": dict(r, archivedAt=stamp)}, upsert=True)
+    old_names = {r["_id"]: r.get("name") for r in old}
+    db.recipes.update_many({"source": {"$ne": COCKTAILS_SOURCE}, "active": True},
+                           {"$set": {"active": False, "updatedAt": stamp, "updatedBy": "החלפת מתכונים"}, "$inc": {"version": 1}})
+    items = list(db.inventory.find({"active": True}))
+    have = {r["name"] for r in db.recipes.find({"source": COCKTAILS_SOURCE})}
+    new_docs = [cocktail_doc(c, items) for c in COCKTAILS if c["name"] not in have]
+    if new_docs:
+        db.recipes.insert_many(new_docs)
+    by_name = {r["name"]: r["_id"] for r in db.recipes.find({"source": COCKTAILS_SOURCE, "active": True})}
+    for p in db.products.find({"active": True, "recipeId": {"$in": list(old_names)}}):
+        oname = old_names.get(p["recipeId"])
+        target = by_name.get(RELINK.get(oname, oname))
+        if target:
+            db.products.update_one({"_id": p["_id"]}, {"$set": {"recipeId": target}, "$inc": {"version": 1}})
+    log(db, "החלפת מתכונים", "recipes replaced", len(old))
 
 
 def migrate_v2(db):
@@ -1387,6 +1446,7 @@ def bootstrap_extra(db, s):
 
 ACTIONS = {
     "bootstrap": a_bootstrap,
+    "recipesArchive": lambda db, s, p, user: {"recipes": [out(r) for r in db.recipes_archive.find()]},
     "saveRecipe": a_save_recipe, "deleteRecipe": deactivate("recipes"),
     "saveItem": a_save_item, "deleteItem": deactivate("inventory"),
     "setCount": a_set_count, "restock": a_restock,
