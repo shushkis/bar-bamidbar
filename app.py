@@ -1445,12 +1445,15 @@ def a_push_unsubscribe(db, s, p, user, ctx):
 
 def send_push(db, settings, title, body, url="/"):
     from pywebpush import WebPushException, webpush
+    from py_vapid import Vapid01
     priv, _ = vapid_keys(db, settings)
+    # המפתח שמור כ-PEM. pywebpush מפרש מחרוזת כ-DER בבסיס 64 ונכשל ("ASN.1 parsing error"), אז מעבירים לו אובייקט מפתח
+    vkey = Vapid01.from_pem(priv.encode())
     sent = 0
     for d in list(db.pushsubs.find()):
         try:
             webpush(d["sub"], json.dumps({"title": title, "body": body, "url": url}, ensure_ascii=False),
-                    vapid_private_key=priv, vapid_claims={"sub": "mailto:bar-app@example.invalid"}, ttl=86400)
+                    vapid_private_key=vkey, vapid_claims={"sub": "mailto:bar-app@example.invalid"}, ttl=86400)
             sent += 1
         except WebPushException as e:
             if e.response is not None and e.response.status_code in (404, 410):
