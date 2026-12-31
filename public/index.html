@@ -311,27 +311,32 @@ function recipesView() {
   var cats = uniq(S.data.recipes.map(function (r) { return r.category; }));
   var words = norm(S.q).split(' ').filter(Boolean);
   var list = S.data.recipes.filter(function (r) {
-    if (S.recipeCat && r.category !== S.recipeCat) return false;
+    if (S.recipeCat && r.color !== S.recipeCat && r.category !== S.recipeCat) return false;
     if (!words.length) return true;
     var hay = norm([r.name, r.nameEn, r.ingredients, r.tags, r.taste, r.category, r.garnish].join(' '));
     return words.every(function (w) { return hay.indexOf(w) >= 0; });
   }).sort(function (a, b) {
     if (words.length) { var an = norm(a.name).indexOf(words[0]) === 0 ? 0 : 1, bn = norm(b.name).indexOf(words[0]) === 0 ? 0 : 1; if (an !== bn) return an - bn; }
-    return a.name.localeCompare(b.name, 'he');
+    var gi = function (r) { var i = CK_GROUPS.map(function (g) { return g[0]; }).indexOf(r.color); return i < 0 ? 9 : i; };
+    return gi(a) - gi(b) || a.name.localeCompare(b.name, 'he'); // מסודר לפי קבוצת הצבע
   });
   return installBanner() + '<div class="search"><input id="q" class="big" type="search" placeholder="🔍 חיפוש לפי שם, מרכיב או טעם…" value="' + esc(S.q) + '">' +
     '<div class="chips"><button class="chip ' + (!S.recipeCat ? 'on' : '') + '" data-rcat="">הכל (' + S.data.recipes.length + ')</button>' +
+    CK_GROUPS.map(function (g) { return '<button class="chip ' + (S.recipeCat === g[0] ? 'on' : '') + '" data-rcat="' + esc(g[0]) + '"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:' + g[2] + ';margin-inline-end:5px"></span>' + esc(g[1]) + '</button>'; }).join('') +
     cats.map(function (c) { return '<button class="chip ' + (S.recipeCat === c ? 'on' : '') + '" data-rcat="' + esc(c) + '">' + esc(c) + '</button>'; }).join('') + '</div></div>' +
     (list.length ? list.map(recipeCard).join('') : '<div class="empty">לא נמצא קוקטייל. אפשר להוסיף חדש עם הכפתור +</div>') +
     '<button class="fab" data-act="newRecipe" aria-label="קוקטייל חדש">+</button>';
 }
+// קבוצות צבע לפי טעם: חמוץ צהוב, ירוק/בוטני ירוק, מתוק אדום, וויסקי/קפה חום
+var CK_GROUPS = [['חמוץ', 'חמוץ', '#e0b419', '#c98a0c'], ['ירוק', 'ירוק / בוטני', '#3f9e4d', '#1f6b3a'], ['מתוק', 'מתוק', '#d9434f', '#a3213a'], ['וויסקי וקפה', 'וויסקי / קפה', '#8a5a2b', '#5a3618']];
+function ckGroup(r) { return CK_GROUPS.filter(function (g) { return g[0] === r.color; })[0]; }
 var CK_COLORS = { "ג'ין": ['#2f9e6e', '#1d6b8f'], 'וודקה': ['#7b5cd6', '#c2477e'], 'טקילה': ['#e2862b', '#d2453d'], 'רום': ['#3aa76d', '#9bb324'],
   'וויסקי': ['#b8742a', '#7a4317'], 'ערק': ['#5fa7c9', '#3c7a5e'], 'ספריץ': ['#f07b2d', '#e2452b'] };
 var TASTE_ICON = { 'מתוק': '🍯', 'חמצמץ': '🍋', 'חריף': '🌶️', 'מלוח': '🧂' };
 function recipeCard(r) {
   var ings = String(r.ingredients || '').split('\n').filter(Boolean);
   var open = S.openRecipe === r.id;
-  var c = CK_COLORS[r.category] || ['#8a6d3b', '#5a4630'];
+  var cg = ckGroup(r), c = cg ? [cg[2], cg[3]] : CK_COLORS[r.category] || ['#8a6d3b', '#5a4630'];
   var tastes = String(r.taste || '').split(/[,،]/).map(function (t) { return t.trim(); }).filter(Boolean);
   var icons = (r.shake ? '<span>🍸 שייקר</span>' : '') + tastes.map(function (t) { return '<span>' + (TASTE_ICON[t] || '•') + ' ' + esc(t) + '</span>'; }).join('');
   return '<div class="card recipe ck ' + (open ? 'open' : '') + '" style="--c1:' + c[0] + ';--c2:' + c[1] + '" data-recipe="' + r.id + '">' +
@@ -355,6 +360,7 @@ function recipeModal(r) {
     '<div class="two"><div><label class="f">שם</label><input id="m_name" value="' + esc(r.name) + '"></div><div><label class="f">שם באנגלית</label><input id="m_nameEn" dir="ltr" value="' + esc(r.nameEn || '') + '"></div></div>' +
     '<div class="two"><div><label class="f">קטגוריה</label><input id="m_category" list="catlist" value="' + esc(r.category) + '"><datalist id="catlist">' + cats.map(function (c) { return '<option value="' + esc(c) + '">'; }).join('') + '</datalist></div>' +
     '<div><label class="f">מחיר (₪)</label><input id="m_price" type="number" inputmode="numeric" value="' + esc(r.price === undefined ? '' : r.price) + '"></div></div>' +
+    '<label class="f">קבוצת צבע (טעם)</label><select id="m_color"><option value="">ללא</option>' + CK_GROUPS.map(function (g) { return '<option value="' + esc(g[0]) + '"' + (r.color === g[0] ? ' selected' : '') + '>' + esc(g[1]) + '</option>'; }).join('') + '</select>' +
     '<label class="f">כוס</label><input id="m_glass" value="' + esc(r.glass) + '">' +
     '<label class="f">מרכיבים (שורה לכל מרכיב)</label><textarea id="m_ingredients" rows="5">' + esc(r.ingredients) + '</textarea>' +
     '<label class="f">הכנה</label><textarea id="m_method" rows="3">' + esc(r.method) + '</textarea>' +
@@ -366,7 +372,7 @@ function recipeModal(r) {
   $('#m_save').onclick = function () {
     var rec = { id: r.id, version: r.version };
     ['name', 'nameEn', 'category', 'glass', 'ingredients', 'method', 'garnish', 'taste'].forEach(function (k) { rec[k] = $('#m_' + k).value.trim(); });
-    rec.tags = rec.taste; rec.shake = $('#m_shake').checked; rec.price = $('#m_price').value.trim();
+    rec.tags = rec.taste; rec.shake = $('#m_shake').checked; rec.price = $('#m_price').value.trim(); rec.color = $('#m_color').value;
     rec.uses = readUses('ru');
     this.disabled = true;
     call('saveRecipe', { recipe: rec }).then(function (saved) { upsertLocal('recipes', saved); S.openRecipe = saved.id; closeModal(); render(); toast('נשמר'); }, enableSave);

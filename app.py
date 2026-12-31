@@ -261,7 +261,7 @@ def a_save_recipe(db, s, p, user):
     if "shake" in r:
         r["shake"] = bool(r["shake"])
     return upsert(db, "recipes", r, user, ["name", "nameEn", "category", "glass", "ingredients", "method", "garnish", "tags",
-                                           "taste", "shake", "price", "uses"], numeric=("price",))
+                                           "taste", "shake", "price", "color", "uses"], numeric=("price",))
 
 
 def a_save_item(db, s, p, user):
@@ -505,7 +505,7 @@ def a_save_settings(db, s, p, user):
 
 # ---------------------------------------------------------------- migrations
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # גודל יחידת מלאי: כמה "יחידות בסיס" יש ביחידה אחת (מ"ל בבקבוק, בקבוקים במארז)
 DEFAULT_SIZES = [
@@ -553,6 +553,8 @@ def migrate(db, settings):
         migrate_v3(db)
     if old < 4:
         migrate_v4(db)
+    if old < 5:
+        migrate_v5(db)
     return db.settings.find_one({"_id": "main"})
 
 
@@ -586,7 +588,7 @@ def cocktail_doc(c, items, user="מתכוני הבר"):
     return {"_id": new_id(), "name": c["name"], "nameEn": c.get("nameEn", ""), "category": c.get("category", ""),
             "glass": "", "ingredients": c.get("ingredients", ""), "method": c.get("method", ""),
             "garnish": c.get("garnish", ""), "tags": c.get("taste", ""), "taste": c.get("taste", ""),
-            "shake": bool(c.get("shake")), "price": c.get("price", 35), "uses": cocktail_uses(c, items), "source": COCKTAILS_SOURCE,
+            "shake": bool(c.get("shake")), "price": c.get("price", 35), "color": c.get("color", ""), "uses": cocktail_uses(c, items), "source": COCKTAILS_SOURCE,
             "active": True, "version": 1, "updatedAt": now_iso(), "updatedBy": user}
 
 
@@ -616,6 +618,21 @@ def migrate_v4(db):
         if target:
             db.products.update_one({"_id": p["_id"]}, {"$set": {"recipeId": target}, "$inc": {"version": 1}})
     log(db, "החלפת מתכונים", "recipes replaced", len(old))
+
+
+COLOR_GROUPS = ["חמוץ", "ירוק", "מתוק", "וויסקי וקפה"]
+
+
+def migrate_v5(db):
+    """קבוצת צבע לפי טעם (בקשת אלי 31.12): חמוץ צהוב, ירוק/בוטני, מתוק אדום, וויסקי/קפה חום.
+    רק למתכונים מהקובץ שעוד אין להם קבוצה, כך ששינוי שנעשה באפליקציה לא נדרס."""
+    by_name = {c["name"]: c.get("color", "") for c in COCKTAILS}
+    for r in db.recipes.find({"source": COCKTAILS_SOURCE, "color": {"$in": [None, ""]}}):
+        if by_name.get(r["name"]):
+            db.recipes.update_one({"_id": r["_id"]}, {"$set": {"color": by_name[r["name"]]}, "$inc": {"version": 1}})
+    for r in db.recipes.find({"source": COCKTAILS_SOURCE, "color": {"$exists": False}}):
+        if by_name.get(r["name"]):
+            db.recipes.update_one({"_id": r["_id"]}, {"$set": {"color": by_name[r["name"]]}, "$inc": {"version": 1}})
 
 
 def migrate_v2(db):
