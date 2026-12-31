@@ -1324,6 +1324,9 @@ def a_apply_receipt(db, s, p, user, ctx):
            "lines": p.get("lines") or [], "applied": applied,
            "image": img if img.startswith("data:image/") and len(img) < 3_000_000 else ""}
     db.receipts.insert_one(rec)
+    paid = num(p.get("total"))
+    if p.get("paidByCard", True) and paid > 0:  # קנייה בכרטיס הנטען: יורדת מהיתרה
+        card_add(db, user, "expense", paid, "קבלה" + (": " + text(p.get("note"), 60) if p.get("note") else ""), "rc:" + rid, ref=rid)
     log(db, user, "receipt", f'{len(applied)} items, total {rec["total"]}')
     rec.pop("image")
     return out(rec)
@@ -1530,6 +1533,110 @@ def run_daily_cron(db, settings):
     return res
 
 
+# ---------------------------------------------------------------- כרטיס נטען והנהלת חשבונות בסיסית
+# הבר קונה בכרטיס נטען. אין חיבור לכרטיס: טעינה נרשמת בכפתור, קנייה (קבלה מאושרת או הוצאה ידנית)
+# מורידה מהיתרה. היתרה = סכום כל התנועות. תנועה לא נמחקת, רק מבוטלת (void), כדי שלא יהיו דריסות.
+
+CARD_TYPES = {"load": 1, "expense": -1, "adjust": 1}
+
+
+def card_balance(db):
+    tot = 0.0
+    for m in db.card.find({"void": {"$ne": True}}, {"amount": 1, "type": 1}):
+        tot += CARD_TYPES.get(m.get("type"), 0) * num(m.get("amount"))
+    return round(tot, 2)
+
+
+def card_add(db, user, typ, amount, note="", mid=None, ref="", date=""):
+    mid = mid or new_id()
+    if db.card.find_one({"_id": mid}):
+        return db.card.find_one({"_id": mid})
+    doc = {"_id": mid, "ts": now_iso(), "date": date or today_str(), "user": user, "type": typ,
+           "amount": clean_num(round(amount, 2)), "note": text(note, 120), "ref": ref, "void": False}
+    db.card.insert_one(doc)
+    log(db, user, "card " + typ, doc["amount"])
+    return doc
+
+
+def a_card_move(db, s, p, user, ctx):
+    typ = p.get("type")
+    if typ not in ("load", "expense", "setBalance"):
+        raise AppError("VALIDATION", "פעולה לא מוכרת")
+    amt = num(p.get("amount"))
+    if typ == "setBalance":  # היתרה בפועל שונה ממה שבאפליקציה: נרשם תיקון בהפרש
+        diff = round(amt - card_balance(db), 2)
+        if abs(diff) >= 0.01:
+            card_add(db, user, "adjust", diff, p.get("note") or "תיקון יתרה לפי הכרטיס", text(p.get("id"), 80) or None)
+    else:
+        if amt <= 0:
+            raise AppError("VALIDATION", "צריך סכום גדול מאפס")
+        card_add(db, user, typ, amt, p.get("note") or "", text(p.get("id"), 80) or None, date=text(p.get("date"), 10))
+    return card_state(db)
+
+
+def a_card_void(db, s, p, user, ctx):
+    db.card.update_one({"_id": p.get("id")}, {"$set": {"void": True, "voidBy": user, "voidAt": now_iso()}})
+    return card_state(db)
+
+
+def card_state(db):
+    return {"balance": card_balance(db), "moves": [out(m) for m in db.card.find({"void": {"$ne": True}}).sort("ts", -1).limit(15)]}
+
+
+def month_range(month):
+    if not re.match(r"^\d{4}-\d{2}$", month or ""):
+        month = today_str()[:7]
+    y, m = int(month[:4]), int(month[5:])
+    end = f"{y + (m == 12):04d}-{(m % 12) + 1:02d}-01"
+    return month, f"{month}-01", end
+
+
+def a_month_report(db, s, p, user, ctx):
+    """תשקיף חודשי: הכנסות מחיובי בר, הוצאות (קניות בכרטיס) ומאזן."""
+    month, start, end = month_range(p.get("month"))
+    sales = list(db.sales.find({"evening": {"$gte": start, "$lt": end}, "status": {"$in": ["open", "billed"]}}))
+    income = round(sum(num(x.get("total")) for x in sales), 2)
+    billed = round(sum(num(x.get("total")) for x in sales if x.get("status") == "billed"), 2)
+    by_ev, by_prod = {}, {}
+    for x in sales:
+        by_ev[x["evening"]] = round(by_ev.get(x["evening"], 0) + num(x.get("total")), 2)
+        k = x.get("productName") or "אחר"
+        e = by_prod.setdefault(k, {"name": k, "qty": 0, "total": 0})
+        e["qty"] = clean_num(num(e["qty"]) + num(x.get("qty")))
+        e["total"] = round(e["total"] + num(x.get("total")), 2)
+    moves = list(db.card.find({"void": {"$ne": True}, "date": {"$gte": start, "$lt": end}}).sort("ts", 1))
+    expenses = [out(m) for m in moves if m.get("type") == "expense"]
+    loads = round(sum(num(m.get("amount")) for m in moves if m.get("type") == "load"), 2)
+    exp_total = round(sum(num(m["amount"]) for m in expenses), 2)
+    return {"month": month, "income": income, "billed": billed, "open": round(income - billed, 2),
+            "evenings": [{"date": k, "total": v} for k, v in sorted(by_ev.items())],
+            "products": sorted(by_prod.values(), key=lambda e: -e["total"])[:25],
+            "expenses": expenses, "expenseTotal": exp_total, "loads": loads,
+            "net": round(income - exp_total, 2), "balance": card_balance(db)}
+
+
+def a_family_report(db, s, p, user, ctx):
+    """דוח למשפחה: כל מה שחויב בחודש על שם שמכיל את מה שחיפשו (גם קונים לערב בלבד וכל היישובים)."""
+    month, start, end = month_range(p.get("month"))
+    q = norm(p.get("q"))
+    if len(q) < 2:
+        raise AppError("VALIDATION", "צריך לפחות שתי אותיות מהשם")
+    words = q.split()
+    people = {}
+    for x in db.sales.find({"evening": {"$gte": start, "$lt": end}, "status": {"$in": ["open", "billed"]}}).sort("ts", 1):
+        hay = " " + norm(f'{x.get("memberName", "")} {x.get("memberAccount", "")}')
+        if not all((" " + w) in hay or (len(w) > 2 and w in hay) for w in words):
+            continue
+        k = x.get("memberId") or x.get("memberName")
+        e = people.setdefault(k, {"memberId": x.get("memberId"), "name": x.get("memberName", ""), "yishuv": x.get("memberYishuv", ""),
+                                  "account": x.get("memberAccount", ""), "guest": str(x.get("memberId", "")).startswith("guest:"),
+                                  "lines": [], "total": 0})
+        e["lines"].append({"date": x["evening"], "product": x.get("productName"), "qty": x.get("qty"),
+                           "total": x.get("total"), "status": x.get("status")})
+        e["total"] = round(e["total"] + num(x.get("total")), 2)
+    return {"month": month, "people": sorted(people.values(), key=lambda e: e["name"])}
+
+
 FEATURE_ACTIONS = {
     "saveShift": a_save_shift, "deleteShift": a_delete_shift, "importShifts": a_import_shifts,
     "addShop": a_add_shop, "toggleShop": a_toggle_shop, "clearShop": a_clear_shop,
@@ -1538,6 +1645,7 @@ FEATURE_ACTIONS = {
     "usagePreview": a_usage_preview, "applyUsage": a_apply_usage,
     "pushKey": a_push_key, "pushSubscribe": a_push_subscribe, "pushUnsubscribe": a_push_unsubscribe,
     "pushTest": a_push_test, "weekly": a_weekly, "syncShifts": a_sync_shifts,
+    "cardMove": a_card_move, "cardVoid": a_card_void, "monthReport": a_month_report, "familyReport": a_family_report,
     "saveStaff": a_save_staff, "importMembers": a_import_members, "deleteStaff": a_delete_staff, "setShiftGroup": a_set_shift_group,
 }
 
@@ -1547,7 +1655,8 @@ def bootstrap_extra(db, s):
     return {"shifts": shifts_window(db), "thisWeek": this_week_shift(db),
             "staff": [out(d) for d in db.staff.find({"active": True}).sort("name", 1)],
             "shoplist": [out(d) for d in db.shoplist.find().sort("ts", 1)],
-            "receipts": [out(d) for d in db.receipts.find({}, {"image": 0}).sort("ts", -1).limit(10)]}
+            "receipts": [out(d) for d in db.receipts.find({}, {"image": 0}).sort("ts", -1).limit(10)],
+            "card": card_state(db)}
 
 
 ACTIONS = {
